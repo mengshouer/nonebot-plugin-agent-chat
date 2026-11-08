@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
-from typing import Any, Protocol, runtime_checkable
+from collections.abc import Callable, Coroutine, Iterable, Iterator
+from functools import wraps
+from typing import Any, Protocol, TypeVar, cast, runtime_checkable
 
-from ..errors import ProviderError
+from ..errors import ProviderError, ProviderTimeoutError
+from ..execution import ModelProgress, run_timed_out
 from ..models import AgentMessage, ModelTurn, ProviderProfile, Source
 from ..tools import ToolSpec
 
@@ -129,6 +131,8 @@ def classify_provider_exception(
     message = f"{class_name}"
     if status_code is not None:
         message += f" (HTTP {status_code})"
+    if isinstance(exc, TimeoutError) or "timeout" in lowered:
+        return ProviderTimeoutError(message, emitted_text=emitted_text)
     return ProviderError(
         message,
         retriable=retriable,
@@ -139,9 +143,43 @@ def classify_provider_exception(
     )
 
 
+StreamMethod = TypeVar(
+    "StreamMethod", bound=Callable[..., Coroutine[Any, Any, ModelTurn]]
+)
+
+
+def model_stream(method: StreamMethod) -> StreamMethod:
+    """Bound real-progress idle time and carry only display-safe partial output."""
+
+    @wraps(method)
+    async def guarded(self: ProtocolAdapter, *args: Any, **kwargs: Any) -> ModelTurn:
+        self.progress = ModelProgress(self.profile.request_timeout_seconds)
+        self.partial_turn = ModelTurn(text="")
+        try:
+            return await self.progress.run(lambda: method(self, *args, **kwargs))
+        except ProviderTimeoutError as exc:
+            exc.partial_turn = self.partial_turn
+            exc.emitted_text = bool(self.partial_turn.text.strip())
+            exc.retriable = not exc.emitted_text and not run_timed_out()
+            raise
+        except asyncio.CancelledError:
+            if not run_timed_out():
+                raise
+            raise ProviderTimeoutError(
+                "Run timeout",
+                error_type="run_timeout",
+                emitted_text=bool(self.partial_turn.text.strip()),
+                partial_turn=self.partial_turn,
+            ) from None
+
+    return cast(StreamMethod, guarded)
+
+
 class ProtocolAdapter(ABC):
     def __init__(self, profile: ProviderProfile, api_key: str) -> None:
         self.profile = profile
+        self.progress = ModelProgress(profile.request_timeout_seconds)
+        self.partial_turn = ModelTurn(text="")
         del api_key  # Credentials live only in the provider SDK client.
 
     @abstractmethod

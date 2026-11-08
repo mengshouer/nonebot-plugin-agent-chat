@@ -1,5 +1,13 @@
 # 更新记录
 
+## [Unreleased]
+
+### 变更
+
+- 整次运行的安全超时 `AGENT_CHAT_RUN_TIMEOUT_SECONDS` 默认改为 `0`（关闭，可显式开启）；排队等待并发槽和 Room 管理锁不再挤占执行预算，排队超时单独记为 `run_queue_timeout`。
+- Profile 的 `request_timeout_seconds` 默认从 `120` 改为 `300`，并检测模型实际进展而不只检测网络数据；正文、reasoning、工具参数和搜索阶段推进续期，空心跳与重复状态不续期。已有显式配置继续按原值生效，需自行更新。
+- 模型请求或执行超时后交付已生成的安全正文，附上未完成提示并设置 `RunResult.partial=True`，不再 retry/fallback；元数据记为 `completed` / `run_timeout_partial`，Room 保存带标记的回答。手动取消和 shutdown 仍不交付部分结果。
+
 ## [0.1.3] - 2026-10-14
 
 ### 新增

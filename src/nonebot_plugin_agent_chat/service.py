@@ -25,6 +25,7 @@ from .errors import (
     ProviderError,
     RoomError,
 )
+from .execution import run_timed_out
 from .fallback import MAX_FALLBACK_PROFILES, is_compatible
 from .formatting import format_token_count
 from .hooks import HookRegistry, RunContext
@@ -668,7 +669,15 @@ class AgentChatService:
                 exc.profile_name = loaded.name
                 raise
             result.actual_profile = loaded.name
-            await self.hooks.run_after_response(result, context)
+            if run_timed_out():
+                return result
+            try:
+                await self.hooks.run_after_response(result, context)
+            except asyncio.CancelledError:
+                if not run_timed_out():
+                    raise
+                # A completed answer must not disappear because postprocessing
+                # used the last part of an explicitly configured safety budget.
             return result
         finally:
             await adapter.close()
@@ -867,7 +876,13 @@ class AgentChatService:
             exclusive_context=exclusive_context,
             enforce_daily_quota=enforce_daily_quota,
         )
-        return await self.guard.execute(request, operation)
+        return await self.guard.execute(
+            request,
+            operation,
+            context_lock=(
+                self.rooms.context_lock(context_key) if exclusive_context else None
+            ),
+        )
 
     async def cancel_runs(self, target: str) -> int:
         return await self.guard.cancel(target)
@@ -1039,28 +1054,27 @@ class AgentChatService:
         outcome_holder: list[CompactionOutcome] = []
 
         async def operation() -> RunResult:
-            async with self.rooms.context_lock(context_key):
-                self.rooms.ensure_enabled()
-                room = await self.rooms.require(context_key)
-                loaded = self._room_profile(room)
-                outcome = await self._compact_room_locked(
-                    room,
-                    loaded,
-                    mode="manual",
-                    custom_instructions=custom_instructions,
-                )
-                if outcome is None:
-                    raise RoomError("当前 Agent Room 没有可压缩的历史对话")
-                outcome_holder.append(outcome)
-                return RunResult(
-                    text=outcome.summary,
-                    sources=[],
-                    usage=outcome.usage or Usage(),
-                    model_turns=1,
-                    local_tool_calls=0,
-                    searches=0,
-                    actual_profile=loaded.name,
-                )
+            self.rooms.ensure_enabled()
+            room = await self.rooms.require(context_key)
+            loaded = self._room_profile(room)
+            outcome = await self._compact_room_locked(
+                room,
+                loaded,
+                mode="manual",
+                custom_instructions=custom_instructions,
+            )
+            if outcome is None:
+                raise RoomError("当前 Agent Room 没有可压缩的历史对话")
+            outcome_holder.append(outcome)
+            return RunResult(
+                text=outcome.summary,
+                sources=[],
+                usage=outcome.usage or Usage(),
+                model_turns=1,
+                local_tool_calls=0,
+                searches=0,
+                actual_profile=loaded.name,
+            )
 
         await self._guarded_run(
             subject_key=subject_key or context_key,
@@ -1100,89 +1114,105 @@ class AgentChatService:
         requested_room = await self.rooms.require(context_key)
 
         async def operation() -> RunResult:
-            # Admission precedes the lock: a management operation can hold it,
-            # but the waiting ask still belongs to cancellation and timeout.
-            async with self.rooms.context_lock(context_key):
-                self.rooms.ensure_enabled()
+            self.rooms.ensure_enabled()
+            room = await self.rooms.require(context_key)
+            # Re-read after waiting: management may have changed the Room
+            # or its binding. Never substitute a missing bound profile.
+            loaded = self._room_profile(room)
+            collected = await collect()
+            self._validate_collected_images(collected)
+            history = await self._load_room_history(room, collected.images)
+            if not loaded.config.capabilities.vision and (
+                collected.images or any(message.images for message in history)
+            ):
+                raise InputError("当前 Agent Room 的 profile 不支持图片")
+            user_message = AgentMessage(
+                role=MessageRole.USER,
+                text=collected.text,
+                images=collected.images,
+            )
+            compaction_usage: Usage | None = None
+            try:
+                result = await self._run_profile_with_retry(
+                    loaded,
+                    [*history, user_message],
+                    subject_key=subject_key,
+                    context_key=context_key,
+                    budget=RunnerBudget(),
+                )
+            except ProviderError as exc:
+                if not exc.context_overflow or exc.emitted_text:
+                    raise
+                compacted = await self._compact_room_locked(
+                    room,
+                    loaded,
+                    mode="overflow",
+                )
+                if compacted is None:
+                    raise
+                compaction_usage = compacted.usage
                 room = await self.rooms.require(context_key)
-                # Re-read after waiting: management may have changed the Room
-                # or its binding. Never substitute a missing bound profile.
-                loaded = self._room_profile(room)
-                collected = await collect()
-                self._validate_collected_images(collected)
                 history = await self._load_room_history(room, collected.images)
-                if not loaded.config.capabilities.vision and (
-                    collected.images or any(message.images for message in history)
-                ):
-                    raise InputError("当前 Agent Room 的 profile 不支持图片")
-                user_message = AgentMessage(
-                    role=MessageRole.USER,
-                    text=collected.text,
-                    images=collected.images,
+                result = await self._run_profile_with_retry(
+                    loaded,
+                    [*history, user_message],
+                    subject_key=subject_key,
+                    context_key=context_key,
+                    budget=RunnerBudget(),
                 )
-                compaction_usage: Usage | None = None
-                try:
-                    result = await self._run_profile_with_retry(
-                        loaded,
-                        [*history, user_message],
-                        subject_key=subject_key,
-                        context_key=context_key,
-                        budget=RunnerBudget(),
-                    )
-                except ProviderError as exc:
-                    if not exc.context_overflow or exc.emitted_text:
-                        raise
-                    compacted = await self._compact_room_locked(
-                        room,
-                        loaded,
-                        mode="overflow",
-                    )
-                    if compacted is None:
-                        raise
-                    compaction_usage = compacted.usage
-                    room = await self.rooms.require(context_key)
-                    history = await self._load_room_history(room, collected.images)
-                    result = await self._run_profile_with_retry(
-                        loaded,
-                        [*history, user_message],
-                        subject_key=subject_key,
-                        context_key=context_key,
-                        budget=RunnerBudget(),
-                    )
 
-                reported_tokens = (
-                    result.usage.input_tokens + result.usage.output_tokens
-                    if result.model_turns == 1
-                    and (result.usage.input_tokens + result.usage.output_tokens) > 0
-                    else 0
-                )
-                if compaction_usage is not None:
-                    result.usage.merge(compaction_usage)
-                await self.rooms.append_turn(
+            reported_tokens = (
+                result.usage.input_tokens + result.usage.output_tokens
+                if not result.partial
+                and result.model_turns == 1
+                and (result.usage.input_tokens + result.usage.output_tokens) > 0
+                else 0
+            )
+            if compaction_usage is not None:
+                result.usage.merge(compaction_usage)
+            save = asyncio.create_task(
+                self.rooms.append_turn(
                     room,
                     collected.text,
                     collected.images,
                     result.text,
                     context_tokens=reported_tokens,
                 )
-                try:
-                    post_compacted = await self._compact_room_locked(
-                        room,
-                        loaded,
-                        mode="auto",
-                    )
-                except asyncio.CancelledError:
+            )
+            try:
+                await asyncio.shield(save)
+            except asyncio.CancelledError:
+                if not run_timed_out():
+                    save.cancel()
+                    await asyncio.gather(save, return_exceptions=True)
                     raise
-                except Exception as exc:  # noqa: BLE001 - best-effort post-turn
-                    logger.warning(
-                        "Agent room post-turn compaction skipped for %s: %s",
-                        room.id,
-                        exc,
-                    )
-                else:
-                    if post_compacted is not None and post_compacted.usage is not None:
-                        result.usage.merge(post_compacted.usage)
+                # Finish the existing atomic save, never replay it: cancellation
+                # during SQLite commit can leave the transaction already saved.
+                await save
+            # Do not spend more model time on a timed-out answer, or let an
+            # optional post-turn summary discard an answer already persisted.
+            if result.partial or run_timed_out():
                 return result
+            try:
+                post_compacted = await self._compact_room_locked(
+                    room,
+                    loaded,
+                    mode="auto",
+                )
+            except asyncio.CancelledError:
+                if not run_timed_out():
+                    raise
+                return result
+            except Exception as exc:  # noqa: BLE001 - best-effort post-turn
+                logger.warning(
+                    "Agent room post-turn compaction skipped for %s: %s",
+                    room.id,
+                    exc,
+                )
+            else:
+                if post_compacted is not None and post_compacted.usage is not None:
+                    result.usage.merge(post_compacted.usage)
+            return result
 
         return await self._guarded_run(
             subject_key=subject_key,

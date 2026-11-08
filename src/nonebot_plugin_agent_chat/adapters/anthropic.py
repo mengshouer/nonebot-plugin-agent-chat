@@ -22,6 +22,7 @@ from .base import (
     classify_provider_exception,
     dump_model,
     is_context_overflow_text,
+    model_stream,
     read_value,
     unique_sources,
     walk_mappings,
@@ -175,6 +176,7 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
             remaining_searches=remaining_searches,
         )
 
+    @model_stream
     async def _stream_turn(
         self,
         messages: list[AgentMessage],
@@ -252,6 +254,12 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                     if block:
                         blocks[index] = block
                         block_type = block.get("type")
+                        if block_type == "text" and block.get("text"):
+                            self.progress.advance()
+                            text_parts.append(str(block["text"]))
+                            self.partial_turn.text = "".join(text_parts)
+                        elif block_type == "thinking" and block.get("thinking"):
+                            self.progress.advance()
                         if block_type in {"tool_use", "server_tool_use"}:
                             json_deltas[index] = ""
                         if (
@@ -268,6 +276,11 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                             # presence of real results still proves a search ran.
                             result_search_blocks += 1
                         sources.extend(self._sources_from_value(block))
+                        if block.get("type") in {
+                            "server_tool_use",
+                            "web_search_tool_result",
+                        }:
+                            self.progress.phase(str(index), str(block.get("type")))
                 elif event_type == "content_block_delta":
                     index = int(read_value(event, "index", 0) or 0)
                     delta = read_value(event, "delta")
@@ -276,10 +289,14 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                     if delta_type == "text_delta":
                         text = str(read_value(delta, "text", "") or "")
                         if text:
+                            self.progress.advance()
                             block["text"] = str(block.get("text") or "") + text
                             text_parts.append(text)
+                            self.partial_turn.text = "".join(text_parts)
                     elif delta_type == "thinking_delta":
                         thinking = str(read_value(delta, "thinking", "") or "")
+                        if thinking:
+                            self.progress.advance()
                         block["thinking"] = str(block.get("thinking") or "") + thinking
                     elif delta_type == "signature_delta":
                         signature = str(read_value(delta, "signature", "") or "")
@@ -288,6 +305,8 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                         )
                     elif delta_type == "input_json_delta":
                         partial = str(read_value(delta, "partial_json", "") or "")
+                        if partial:
+                            self.progress.advance()
                         json_deltas[index] = json_deltas.get(index, "") + partial
                     elif delta_type == "citations_delta":
                         citation = dump_model(read_value(delta, "citation"))
@@ -301,6 +320,12 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                 elif event_type == "content_block_stop":
                     index = int(read_value(event, "index", 0) or 0)
                     block = blocks.get(index, {})
+                    if block.get("type") in {
+                        "tool_use",
+                        "server_tool_use",
+                        "web_search_tool_result",
+                    }:
+                        self.progress.phase(str(index), "stopped")
                     if block.get("type") in {
                         "tool_use",
                         "server_tool_use",
@@ -324,6 +349,10 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                             f"{error_type} {detail}"
                         ),
                     )
+                elif event_type == "message_stop":
+                    # Terminal event: do not wait for a socket close that some
+                    # gateways never send, or a finished turn becomes a timeout.
+                    break
                 elif event_type == "message_delta":
                     delta = read_value(event, "delta")
                     finish_reason = read_value(delta, "stop_reason") or finish_reason
@@ -344,6 +373,11 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                 exc, emitted_text=bool(text_parts)
             ) from exc
         finally:
+            self.partial_turn.sources = unique_sources(sources)
+            self.partial_turn.usage = usage
+            self.partial_turn.hosted_searches = max(
+                server_search_blocks, reported_searches, result_search_blocks
+            )
             if stream is not None:
                 close = getattr(stream, "close", None)
                 if close is not None:

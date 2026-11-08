@@ -43,7 +43,7 @@ class Config(BaseSettings):
     agent_chat_max_local_tool_calls: int = Field(default=8, ge=0)
     agent_chat_max_searches: int = Field(default=10, ge=0)
     agent_chat_tool_timeout_seconds: float = Field(default=30.0, gt=0)
-    agent_chat_run_timeout_seconds: float = Field(default=180.0, gt=0)
+    agent_chat_run_timeout_seconds: float = Field(default=0.0, ge=0)
 
     agent_chat_message_chunk_chars: int = Field(default=1000, ge=0)
     # 0 = no plugin-imposed limit; Telegram defaults to that so it uses its own

@@ -45,7 +45,7 @@ PROFILE_FIELD_HELP: dict[str, str] = {
     "context_window": "模型最大上下文窗口（token 数，默认 200000）",
     "max_output_tokens": "单次回答的最大输出 token 数",
     "max_builtin_tool_calls": "内置工具（如搜索）最多调用几次",
-    "request_timeout_seconds": "单次模型请求超时（秒）",
+    "request_timeout_seconds": "模型无实际进展及网络读写等待上限（秒，默认 300）",
     "temperature": "采样温度 0–2；留空用服务端默认",
     "extra_headers": "附加请求头（JSON 对象；可放 Authorization，注意保密）",
     "extra_query": "附加 URL 查询参数（JSON 对象）",

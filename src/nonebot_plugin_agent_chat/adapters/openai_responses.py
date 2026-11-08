@@ -5,7 +5,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from ..errors import ProviderError
+from ..errors import ProviderError, ProviderTimeoutError
 from ..models import (
     AgentMessage,
     MessageRole,
@@ -22,6 +22,7 @@ from .base import (
     classify_provider_exception,
     dump_model,
     is_context_overflow_text,
+    model_stream,
     read_value,
     unique_sources,
     walk_mappings,
@@ -196,6 +197,7 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
             remaining_searches=remaining_searches,
         )
 
+    @model_stream
     async def _stream_turn(
         self,
         messages: list[AgentMessage],
@@ -260,21 +262,73 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
             stream = await self.client.responses.create(**request)
             async for event in stream:
                 event_type = str(read_value(event, "type", ""))
+                if event_type in {
+                    "response.reasoning_text.delta",
+                    "response.reasoning_summary_text.delta",
+                    "response.function_call_arguments.delta",
+                } and read_value(event, "delta"):
+                    self.progress.advance()
+                elif event_type in {
+                    "response.web_search_call.in_progress",
+                    "response.web_search_call.searching",
+                    "response.web_search_call.completed",
+                }:
+                    item_id = str(
+                        read_value(event, "item_id")
+                        or read_value(event, "output_index", 0)
+                    )
+                    self.progress.phase(item_id, event_type)
                 if event_type == "response.output_text.delta":
                     delta = str(read_value(event, "delta", "") or "")
                     if delta:
+                        self.progress.advance()
                         text_parts.append(delta)
+                        self.partial_turn.text = "".join(text_parts)
                 elif event_type == "response.refusal.delta":
                     delta = str(read_value(event, "delta", "") or "")
                     if delta:
+                        self.progress.advance()
                         refusal_parts.append(delta)
+                        self.partial_turn.text = "".join(text_parts or refusal_parts)
                 elif event_type == "response.output_text.annotation.added":
                     annotation = read_value(event, "annotation")
                     sources.extend(self._sources_from_value(annotation))
+                elif event_type == "response.output_item.added":
+                    item = dump_model(read_value(event, "item"))
+                    if item.get("type") == "web_search_call":
+                        self.progress.phase(str(item.get("id") or "search"), "added")
                 elif event_type == "response.output_item.done":
                     item = dump_model(read_value(event, "item"))
                     if item:
+                        item_id = str(item.get("id") or "")
+                        if item_id:
+                            native_items = [
+                                prior
+                                for prior in native_items
+                                if prior.get("id") != item_id
+                            ]
                         native_items.append(item)
+                        item_type = str(item.get("type") or "")
+                        if item_type in {
+                            "web_search_call",
+                            "function_call",
+                            "reasoning",
+                        }:
+                            self.progress.phase(
+                                str(
+                                    item.get("id")
+                                    or read_value(event, "output_index", 0)
+                                ),
+                                "done",
+                            )
+                        if not text_parts and not refusal_parts:
+                            self.partial_turn.text = self._text_from_items(native_items)
+                        self.partial_turn.sources = self._sources_from_value(
+                            native_items
+                        )
+                        self.partial_turn.hosted_searches = self._hosted_search_count(
+                            native_items
+                        )
                 elif event_type == "response.completed":
                     response = read_value(event, "response")
                     response_items = read_value(response, "output", []) or []
@@ -287,6 +341,10 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
                     usage = self._usage_from_response(response)
                     sources.extend(self._sources_from_value(response_items))
                     finish_reason = "completed"
+                    # The response is final: some gateways keep the SSE
+                    # connection open afterwards, and waiting for a close that
+                    # never comes would turn a finished answer into a timeout.
+                    break
                 elif event_type == "response.incomplete":
                     response = read_value(event, "response")
                     response_items = read_value(response, "output", []) or []
@@ -300,6 +358,9 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
                     finish_reason = str(
                         read_value(details, "reason", "incomplete") or "incomplete"
                     )
+                    # Same as response.completed: a truncated response is still
+                    # terminal, so do not wait for the socket to close.
+                    break
                 elif event_type in ("response.failed", "error"):
                     error = read_value(event, "error") or read_value(
                         read_value(event, "response"), "error"
@@ -311,6 +372,8 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
                         "rate_limit_exceeded",
                         "timeout",
                     }
+                    if code == "timeout":
+                        raise ProviderTimeoutError("OpenAI Responses stream timeout")
                     raise ProviderError(
                         f"OpenAI Responses stream error: {code or 'unknown'}",
                         retriable=retriable,
@@ -325,6 +388,10 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
                 exc, emitted_text=bool(text_parts or refusal_parts)
             ) from exc
         finally:
+            self.partial_turn.sources = unique_sources(
+                [*sources, *self.partial_turn.sources]
+            )
+            self.partial_turn.usage = usage
             if stream is not None:
                 close = getattr(stream, "close", None)
                 if close is not None:

@@ -993,7 +993,7 @@ class ServiceGuardTests(unittest.IsolatedAsyncioTestCase):
                         ),
                         timeout=0.5,
                     )
-                self.assertEqual(raised.exception.error_type, "run_timeout")
+                self.assertEqual(raised.exception.error_type, "run_queue_timeout")
                 self.assertFalse(self.service.guard.active_runs)
                 run.assert_not_awaited()
 

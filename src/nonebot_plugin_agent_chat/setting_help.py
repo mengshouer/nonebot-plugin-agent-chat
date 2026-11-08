@@ -74,7 +74,10 @@ SETTING_HELP: dict[str, str] = {
     "AGENT_CHAT_MAX_LOCAL_TOOL_CALLS": "一次回答最多执行多少次本地只读工具",
     "AGENT_CHAT_MAX_SEARCHES": "一次回答最多搜索几次；0 = 禁用搜索",
     "AGENT_CHAT_TOOL_TIMEOUT_SECONDS": "单个本地工具的超时（秒）",
-    "AGENT_CHAT_RUN_TIMEOUT_SECONDS": "一次回答的整体超时（秒）",
+    "AGENT_CHAT_RUN_TIMEOUT_SECONDS": (
+        "可选安全总时长（秒）；0 = 关闭，正数时排队与执行分别计时；"
+        "模型仍受 Profile 的无进展超时限制"
+    ),
     "AGENT_CHAT_MESSAGE_CHUNK_CHARS": (
         "文本分条长度（字符）；0 = 插件不主动分段（按平台上限或整段发送）；"
         "平台覆盖优先生效"

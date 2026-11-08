@@ -14,7 +14,7 @@ from ..models import (
     Usage,
 )
 from ..tools import ToolSpec
-from .base import ProtocolAdapter, classify_provider_exception, read_value
+from .base import ProtocolAdapter, classify_provider_exception, model_stream, read_value
 
 
 class ThinkTagFilter:
@@ -145,6 +145,7 @@ class OpenAIChatAdapter(ProtocolAdapter):
             return "none" if self.profile.capabilities.reasoning else None
         return effort.value
 
+    @model_stream
     async def stream_turn(
         self,
         messages: list[AgentMessage],
@@ -206,6 +207,7 @@ class OpenAIChatAdapter(ProtocolAdapter):
                             read_value(completion_details, "reasoning_tokens", 0) or 0
                         ),
                     )
+                    self.partial_turn.usage = usage
 
                 choices = read_value(chunk, "choices", []) or []
                 if not choices:
@@ -215,12 +217,15 @@ class OpenAIChatAdapter(ProtocolAdapter):
                 delta = read_value(choice, "delta")
                 reasoning_content = read_value(delta, "reasoning_content")
                 if isinstance(reasoning_content, str) and reasoning_content:
+                    self.progress.advance()
                     reasoning_parts.append(reasoning_content)
                 content = read_value(delta, "content")
                 if isinstance(content, str) and content:
+                    self.progress.advance()
                     visible = think_filter.feed(content)
                     if visible:
                         text_parts.append(visible)
+                        self.partial_turn.text = "".join(text_parts)
 
                 for call_delta in read_value(delta, "tool_calls", []) or []:
                     index = int(read_value(call_delta, "index", 0) or 0)
@@ -234,8 +239,10 @@ class OpenAIChatAdapter(ProtocolAdapter):
                     name = read_value(function, "name")
                     arguments = read_value(function, "arguments")
                     if name:
+                        self.progress.advance()
                         current["name"] += str(name)
                     if arguments:
+                        self.progress.advance()
                         current["arguments"] += str(arguments)
         except ProviderError:
             raise

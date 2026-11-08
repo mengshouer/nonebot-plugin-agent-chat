@@ -8,5 +8,5 @@
   "exa_num_results": 5,
   "fallback_profiles": [],
   "max_output_tokens": 4096,
-  "request_timeout_seconds": 120
+  "request_timeout_seconds": 300
 }

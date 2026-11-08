@@ -6,7 +6,13 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .adapters.base import HostedSearchAdapter, ProtocolAdapter, unique_sources
-from .errors import ProviderError, ProviderIncompleteError, ToolExecutionError
+from .errors import (
+    ProviderError,
+    ProviderIncompleteError,
+    ProviderTimeoutError,
+    ToolExecutionError,
+)
+from .execution import run_timed_out
 from .hooks import HookRegistry, RunContext
 from .models import (
     AgentMessage,
@@ -19,6 +25,8 @@ from .models import (
     Usage,
 )
 from .tools import ToolContext, ToolRegistry, ToolRisk, ToolSpec
+
+TIMEOUT_NOTICE = "[回答因执行超时未完成]"
 
 
 @dataclass(frozen=True)
@@ -167,10 +175,48 @@ class AgentRunner:
         )
 
     async def run(self, messages: list[AgentMessage]) -> RunResult:
+        self._visible_parts: list[str] = []
+        self._sources: list[Source] = []
+        self._usage = Usage()
+        self._search_reservation = 0
+        try:
+            return await self._run(messages)
+        except ProviderTimeoutError as exc:
+            turn = exc.partial_turn
+            if turn is not None:
+                if turn.text.strip():
+                    self._visible_parts.append(turn.text.strip())
+                self._sources.extend(turn.sources)
+                self._usage.merge(turn.usage)
+            if not self._visible_parts:
+                raise
+            return self._partial_result(turn.hosted_searches if turn else 0)
+        except asyncio.CancelledError:
+            if not run_timed_out() or not self._visible_parts:
+                raise
+            return self._partial_result()
+
+    def _partial_result(self, current_searches: int = 0) -> RunResult:
+        text = "\n\n".join(self._visible_parts).rstrip()
+        if not text.endswith(TIMEOUT_NOTICE):
+            text += "\n\n" + TIMEOUT_NOTICE
+        return RunResult(
+            text=text,
+            sources=unique_sources(self._sources),
+            usage=self._usage,
+            model_turns=self.budget.model_turns,
+            local_tool_calls=self.budget.local_tool_calls,
+            # A failed hosted search keeps its conservative budget reservation
+            # for retry safety, but unknown usage is not reported as actual use.
+            searches=self.budget.searches - self._search_reservation + current_searches,
+            partial=True,
+        )
+
+    async def _run(self, messages: list[AgentMessage]) -> RunResult:
         history = list(messages)
-        visible_parts: list[str] = []
-        sources: list[Source] = []
-        usage = Usage()
+        visible_parts = self._visible_parts
+        sources = self._sources
+        usage = self._usage
 
         while self.budget.model_turns < self.limits.max_model_turns:
             self.budget.model_turns += 1
@@ -189,6 +235,7 @@ class AgentRunner:
                 else 0
             )
             self.budget.searches += hosted_search_reservation
+            self._search_reservation = hosted_search_reservation
             try:
                 turn = await self._stream_turn(
                     history,
@@ -198,9 +245,11 @@ class AgentRunner:
             except ProviderError as exc:
                 # Retrying after a local tool ran could duplicate side effects in
                 # future extensions, even though MVP tools are read-only.
-                if self.budget.local_tool_calls:
+                exc.emitted_text = exc.emitted_text or bool(visible_parts)
+                if self.budget.local_tool_calls or exc.emitted_text:
                     exc.retriable = False
                 raise
+            self._search_reservation = 0
             self.budget.searches -= hosted_search_reservation
             usage.merge(turn.usage)
             sources.extend(turn.sources)

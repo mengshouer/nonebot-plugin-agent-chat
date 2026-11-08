@@ -92,7 +92,7 @@ class ProviderProfile(BaseModel):
     context_window: int = Field(default=200_000, ge=4096)
     max_output_tokens: int = Field(default=4096, ge=1)
     max_builtin_tool_calls: int = Field(default=10, ge=0)
-    request_timeout_seconds: float = Field(default=120.0, gt=0)
+    request_timeout_seconds: float = Field(default=300.0, gt=0)
     temperature: float | None = Field(default=None, ge=0, le=2)
     extra_headers: dict[str, str] = Field(default_factory=dict)
     extra_query: dict[str, Any] = Field(default_factory=dict)
@@ -332,3 +332,4 @@ class RunResult:
     searches: int
     actual_profile: str = ""
     run_id: str = ""
+    partial: bool = False

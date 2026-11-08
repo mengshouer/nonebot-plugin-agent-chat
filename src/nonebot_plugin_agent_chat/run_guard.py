@@ -8,7 +8,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from .config import Config
-from .errors import BusyError, InputError, ProviderError
+from .errors import BusyError, InputError
+from .execution import run_with_timeout
 from .models import RunResult
 from .storage import AgentStore
 
@@ -69,6 +70,8 @@ class RunGuard:
         self,
         request: RunRequest,
         operation: Callable[[], Awaitable[RunResult]],
+        *,
+        context_lock: asyncio.Lock | None = None,
     ) -> RunResult:
         now = time.monotonic()
         task = asyncio.current_task()
@@ -100,18 +103,39 @@ class RunGuard:
                     request.requested_profile,
                 )
                 run_recorded = True
-                async with self._semaphore:
-                    return await operation()
+                # Snapshot a live semaphore and the timeout for this admission;
+                # queue and execution each get a separate full budget.
+                semaphore = self._semaphore
+                seconds = self.config.agent_chat_run_timeout_seconds
+                semaphore_acquired = False
+                context_acquired = False
 
-            result = await asyncio.wait_for(
-                execute_run(),
-                timeout=self.config.agent_chat_run_timeout_seconds,
-            )
+                async def acquire() -> None:
+                    nonlocal semaphore_acquired, context_acquired
+                    await semaphore.acquire()
+                    semaphore_acquired = True
+                    if context_lock is not None:
+                        await context_lock.acquire()
+                        context_acquired = True
+
+                try:
+                    await run_with_timeout(
+                        acquire, seconds, error_type="run_queue_timeout"
+                    )
+                    return await run_with_timeout(operation, seconds)
+                finally:
+                    if context_acquired and context_lock is not None:
+                        context_lock.release()
+                    if semaphore_acquired:
+                        semaphore.release()
+
+            result = await execute_run()
             result.run_id = run_id
             await self.store.finish_run(
                 run_id,
                 status="completed",
                 result=result,
+                error_type="run_timeout_partial" if result.partial else None,
                 duration_ms=int((time.monotonic() - now) * 1000),
             )
             return result
@@ -124,19 +148,6 @@ class RunGuard:
                     duration_ms=int((time.monotonic() - now) * 1000),
                 )
             raise
-        except asyncio.TimeoutError:
-            if run_recorded:
-                await self.store.finish_run(
-                    run_id,
-                    status="failed",
-                    error_type="run_timeout",
-                    duration_ms=int((time.monotonic() - now) * 1000),
-                )
-            raise ProviderError(
-                "Run timeout",
-                retriable=False,
-                error_type="run_timeout",
-            )
         except Exception as exc:
             if run_recorded:
                 await self.store.finish_run(
