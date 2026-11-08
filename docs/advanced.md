@@ -47,6 +47,16 @@ Prompt 优先级：非空 `system_prompt` → `system_prompt_file` → 全局默
 
 `/agentctl use <profile>` 临时全局覆盖，重启恢复默认配置。Room 绑定独立持久化，不跟随全局切换。fallback 不发生在可见输出、本地工具执行或不可重试错误之后；Room 不自动换用其他 Profile。
 
+## 超时与部分回答
+
+- `AGENT_CHAT_RUN_TIMEOUT_SECONDS` 默认 `0`：不因总耗时长而中断正在推进的任务。显式设为正数可开启安全总时长上限；等待全局并发槽和 Room 管理锁共用一份排队预算，拿到锁后重新获得完整执行预算。并发满额和 Room 忙时仍按原规则直接拒绝新请求，不新增无界队列。队列超时记为 `run_queue_timeout`，执行超时记为 `run_timeout`。
+- Profile 的 `request_timeout_seconds` 默认 `300` 秒，同时限制网络读写等待和单次模型请求的**无实际进展时间**。正文、reasoning delta、工具参数和新的搜索阶段会刷新计时；空 SSE 心跳和重复状态不会。思考内容仅用于判断活性，不展示或额外持久化。完全静默的深度思考也受此限制，可按 Profile 显式调高，不按 effort 隐式放大。
+- 轮数、工具调用、搜索次数和输出 token 预算仍生效；本地工具继续使用 `AGENT_CHAT_TOOL_TIMEOUT_SECONDS`。自定义 hook/工具代码仍是可信扩展，应自行保证可取消且不阻塞 event loop。
+- 模型请求超时或执行硬上限触发时，若已有可展示正文，会交付已完成轮次及当前 stream 的已生成正文，并追加 `[回答因执行超时未完成]`，不再重试或切换 fallback，也不会执行未完成的工具调用。`RunResult.partial=True`，元数据记录 `completed` 与 `run_timeout_partial`；尚未收到的 token 用量不估填。
+- Room 保存本次提问和带标记的部分回答，便于追问；超时后的回答不再触发额外压缩请求。若正文已完成，之后可选的自动压缩触及硬上限不会丢弃该回答。手动取消及 shutdown 不转成部分成功；无正文的超时仍报错、不写入空 assistant 消息。
+- 升级时请检查显式配置：旧 `.env.agent_chat` 中的 `AGENT_CHAT_RUN_TIMEOUT_SECONDS=180` 和 Profile 中的 `request_timeout_seconds=120` 仍会覆盖新默认值，不会自动迁移。
+- 超时属于可重试的瞬时错误：无正文的空闲超时会按现有策略重试一次，并按 fallback 链依次尝试。代价是最坏情况下用户要等到 `2 × 失败候选 profile 数 × request_timeout_seconds`（默认上限约 30 分钟）才看到错误；如果希望快速失败，请把对应 profile 的 `request_timeout_seconds` 调低，或减少 fallback 链。
+
 ## Profile 规则
 
 管理员可以给平台或群绑定默认 Profile：

@@ -151,6 +151,7 @@ nonebot-agent-chat --profile openai-chat "你好"
 
 - **没有回复？** 检查是否使用了配置的提问触发词（默认 `/llm`）、白名单的平台标识和 ID 是否正确，再由管理员查看 `/agentctl status`。
 - **认证或模型错误？** 检查当前 Profile 的模型 ID、API key 对应的环境变量，以及兼容网关的 `base_url`。已导出的环境变量优先于 dotenv。
+- **复杂思考任务超时？** 总时长上限默认关闭（`AGENT_CHAT_RUN_TIMEOUT_SECONDS=0`），模型请求默认连续 300 秒无实际进展才超时；已有正文时交付带未完成标记的部分回答。旧配置里的 `180` / `120` 仍会覆盖新默认值，详见[超时与部分回答](docs/advanced.md#超时与部分回答)。
 - **改配置没生效？** 手动修改后执行 `/agentctl reload`；提示需重启的项要重启 Bot。
 - **没有转成图片？** 确认安装了 extra 和匹配的 Chromium，查看 status；Telegram 有默认关闭图片回复的平台覆盖。
 
