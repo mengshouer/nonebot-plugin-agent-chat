@@ -82,21 +82,42 @@ nonebot-agent-chat --rule-unset --scope QQClient --group 123456789
 
 ## Agent Room
 
-设置 `AGENT_CHAT_ROOM_ENABLED=true` 并重载，仅 superuser 可使用：
+设置 `AGENT_CHAT_ROOM_ENABLED=true` 并重载。管理命令仅 superuser；已放行会话中的用户（私聊匹配 `AGENT_CHAT_ALLOWED_USERS`，群聊匹配 `AGENT_CHAT_ALLOWED_GROUPS`）可用 `ask` 与只读的 `status`：
 
 ```text
-/agent_room new [name]
-/agent_room ask <question>
-/agent_room use <profile>
-/agent_room status
-/agent_room compact [focus]
-/agent_room clear
-/agent_room close
+/agent_room new [name]       # superuser
+/agent_room use <profile>    # superuser
+/agent_room compact [focus]  # superuser
+/agent_room clear            # superuser
+/agent_room close            # superuser
+/agent_room list             # superuser，列出本会话的 Room
+/agent_room delete <ID前缀>  # superuser，立即删除并清理图片
+/agent_room status           # superuser 或已放行用户
+/agent_room ask <question>   # superuser 或已放行用户
+/agent_room <question>       # 同上，`ask` 可省略
+/ar ...                      # 与 /agent_room 完全等价
 ```
+
+`list` 按新→旧列出本会话的 Room（含已关闭与升级前的 legacy Room），并给出 8 位 ID 前缀；`delete` 按唯一前缀立即删除该 Room、它的消息和缓存图片，**不可恢复**。删除只限本会话的 Room，不能跨群操作。`clear` 只清空当前活跃 Room 的历史；`close` 只停用，磁盘占用要等保留期清理。
+
+短别名 `/ar` 与 `/agent_room` 共用同一套子命令和权限，例如 `/ar 你好`、`/ar ask 你好`、`/ar status`。首个词精确等于子命令名时才当作子命令，否则整段都是问题；**不做拼写纠错**，`/ar statsu` 会作为问题调用模型。
+
+未放行用户发裸命令或纯文本时会被静默忽略（与 `/llm` 未放行时的行为一致）；只有显式子命令（如 `/ar ask 你好`、`/ar new`）才会收到无权限提示。
+
+### Room 自动提问
+
+设置 `AGENT_CHAT_ROOM_AUTO_ASK=true` 后，本该触发 bot 的消息（`AGENT_CHAT_TRIGGERS`、`AGENT_CHAT_ENABLE_AT` 的 @bot、私聊自动回复）在该会话**已有活跃 Room** 时会改走 Room 的有记忆路径，群里就不用每条都打命令。
+
+- 白名单、@ 门槛和冷却仍按原规则生效，不会对无关闲聊回复。
+- 没有活跃 Room 时静默回退为无记忆回答（只记 debug 日志）；Room 忙时仍直接拒绝，不降级、不排队。
+- 私聊与群聊共用同一开关；建议先用 `/agent_room new` 建好 Room 再打开。
+- Room 绑定的 Profile 必须具备视觉能力（`capabilities.vision`），否则带图提问会明确报错，而不是退回无记忆路径。
 
 Room 的提问与回答存入数据库，图片使用本地缓存。当累计上下文达到当前 Profile `context_window`（默认 `200000` tokens）的 `AGENT_CHAT_ROOM_COMPACT_THRESHOLD_PERCENT`（默认 `80%`）或遇到上下文超限报错时，插件会自动将早期问答滚动压缩为结构化摘要并保留近期原文；也可随时执行 `/agent_room compact [关注点]`（CLI 会话内 `:compact [关注点]`）主动压缩。已被归纳进摘要的早期轮次仅保留文字摘要并清理原图缓存，近期未压缩轮次的图片正常保留。`clear` 清除该 Room 历史与摘要，`close` 关闭 Room，不等同于删除全部历史数据。不需要持久化请保持默认关闭。
 
-**同一 Room 忙时，新提问会被拒绝，不会后台排队。** 请求受并发、超时和 `/agentctl cancel` 管理。Room 按会话隔离，Telegram 论坛 topic 另行隔离；同一群/话题的 Room 不是每位提问者独享的私人会话。
+**同一 Room 忙时，新提问会被拒绝，不会后台排队。** 请求受并发、超时和 `/agentctl cancel` 管理。Room 按会话隔离，Telegram 论坛 topic 另行隔离；同一群/话题的 Room 由全体成员共用（不是每位提问者独享的私人会话），私聊则为每人独立一份——放行用户都能提问，也都能看到 Room 上下文里引用到的内容。这意味着任一放行成员都可以让模型复述上下文中的他人内容：只把可信成员加入白名单。
+
+升级注意：Room 的会话键在群/话题中不再包含提问者，旧版本创建的**群** Room 不会被自动迁移，也不会被保留期清理。它们在 `/ar list` 中显示为 `[legacy]`，可用 `/ar delete <ID 前缀>` 删除；想保留历史则需手动迁移或重新 `/agent_room new`。私聊 Room 不受影响。
 
 ## 图片与长回答
 
