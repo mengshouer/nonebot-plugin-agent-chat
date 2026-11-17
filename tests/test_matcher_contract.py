@@ -17,22 +17,25 @@ class MatcherContractTests(unittest.TestCase):
         """A reloaded config must govern the message that triggered the reload."""
 
         tree = ast.parse(SOURCES["matchers"].read_text(encoding="utf-8"))
-        function = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "_should_trigger"
-        )
-        first = function.body[0]
-        self.assertIsInstance(first, ast.Expr)
-        assert isinstance(first, ast.Expr)
-        self.assertIsInstance(first.value, ast.Await)
-        assert isinstance(first.value, ast.Await)
-        call = first.value.value
-        self.assertIsInstance(call, ast.Call)
-        assert isinstance(call, ast.Call)
-        self.assertIsInstance(call.func, ast.Name)
-        assert isinstance(call.func, ast.Name)
-        self.assertEqual(call.func.id, "_adopt_pending_reload")
+        for handler_name in ("_should_trigger", "_handle_room_command"):
+            with self.subTest(handler=handler_name):
+                function = next(
+                    node
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.AsyncFunctionDef)
+                    and node.name == handler_name
+                )
+                first = function.body[0]
+                self.assertIsInstance(first, ast.Expr)
+                assert isinstance(first, ast.Expr)
+                self.assertIsInstance(first.value, ast.Await)
+                assert isinstance(first.value, ast.Await)
+                call = first.value.value
+                self.assertIsInstance(call, ast.Call)
+                assert isinstance(call, ast.Call)
+                self.assertIsInstance(call.func, ast.Name)
+                assert isinstance(call.func, ast.Name)
+                self.assertEqual(call.func.id, "_adopt_pending_reload")
 
     def test_matchers_do_not_infer_scopes_from_adapter_names(self) -> None:
         source = SOURCES["matchers"].read_text(encoding="utf-8")

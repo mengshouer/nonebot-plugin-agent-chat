@@ -52,16 +52,19 @@ from .image_reply import (
     deliver_answer,
 )
 from .input import (
+    AGENT_ROOM_ALIAS,
     AGENT_ROOM_COMMAND,
     AGENTCTL_COMMAND,
+    ROOM_SUBCOMMANDS,
     command_parts,
     has_trigger,
     is_other_bot_command,
     is_reserved_control_text,
+    room_command_parts,
     rule_target,
     strip_command_mention,
 )
-from .message_input import collect_message_input
+from .message_input import collect_message_input, reply_of
 from .platforms import (
     ChatIdentity,
     applicable_rule_rows,
@@ -179,12 +182,20 @@ llm = on_message(
 command_mention = CommandMentionExtension()
 
 
-def _control_matcher(command: Alconna) -> type[AlconnaMatcher]:
-    """Alconna matcher shared by the superuser control commands."""
+def _control_matcher(
+    command: Alconna,
+    *,
+    permission: Any = SUPERUSER,
+) -> type[AlconnaMatcher]:
+    """Alconna matcher shared by the control commands.
+
+    ``/agent_room`` passes ``None`` and enforces per-subcommand permissions in
+    the handler: whitelisted users may ask, management stays superuser-only.
+    """
 
     return on_alconna(
         command,
-        permission=SUPERUSER,
+        permission=permission,
         priority=5,
         block=True,
         auto_send_output=False,
@@ -196,8 +207,10 @@ def _control_matcher(command: Alconna) -> type[AlconnaMatcher]:
 
 _agentctl_command = Alconna(AGENTCTL_COMMAND, Args["parts", MultiVar(Any), ()])
 _agent_room_command = Alconna(AGENT_ROOM_COMMAND, Args["parts", MultiVar(Any), ()])
+_agent_room_alias_command = Alconna(AGENT_ROOM_ALIAS, Args["parts", MultiVar(Any), ()])
 agentctl = _control_matcher(_agentctl_command)
-agent_room = _control_matcher(_agent_room_command)
+agent_room = _control_matcher(_agent_room_command, permission=None)
+ar = _control_matcher(_agent_room_alias_command, permission=None)
 
 
 def _describe_delivery_failure(failures: list[str]) -> str:
@@ -408,29 +421,55 @@ async def handle_llm(bot: Bot, event: Event) -> None:
             event=event,
             bot=bot,
         )
-        # A dedicated task, not a bare await: the run guard records the current
-        # task so /agentctl cancel cancels the run while this handler survives to
-        # report the outcome.
-        # Mention stripping only happens where the platform declares that form;
-        # other platforms keep the raw text.
         username = _bot_username(bot) if uses_command_mentions(identity.scope) else None
-        task = asyncio.create_task(
-            service.ask_deferred(
-                lambda: collect_message_input(
-                    message,
-                    bot=bot,
-                    event=event,
-                    remove_triggers=plugin_config.agent_chat_triggers,
-                    bot_username=username,
-                    max_reply_chars=plugin_config.agent_chat_max_reply_chars,
-                    max_images=plugin_config.agent_chat_max_images,
-                    max_image_bytes=plugin_config.agent_chat_max_image_bytes,
-                ),
-                subject_key=identity.subject_key,
-                context_key=identity.context_key,
-                conversation=identity.conversation,
+
+        def collect():
+            return collect_message_input(
+                message,
+                bot=bot,
+                event=event,
+                remove_triggers=plugin_config.agent_chat_triggers,
+                bot_username=username,
+                max_reply_chars=plugin_config.agent_chat_max_reply_chars,
+                max_images=plugin_config.agent_chat_max_images,
+                max_image_bytes=plugin_config.agent_chat_max_image_bytes,
             )
-        )
+
+        # An active Room takes over messages that already passed the trigger,
+        # whitelist and mention checks. Without a Room the stateless path keeps
+        # working, and the switch defaults to off.
+        use_room = False
+        if (
+            plugin_config.agent_chat_room_enabled
+            and plugin_config.agent_chat_room_auto_ask
+        ):
+            use_room = await service.rooms.status(identity.context_key) is not None
+            if not use_room:
+                logger.debug(
+                    "Agent Room auto-ask is on but {} has no active room; "
+                    "answering without memory",
+                    identity.context_key,
+                )
+        if use_room:
+            task = asyncio.create_task(
+                service.ask_room_deferred(
+                    collect,
+                    subject_key=identity.subject_key,
+                    context_key=identity.context_key,
+                )
+            )
+        else:
+            # A dedicated task, not a bare await: the run guard records the
+            # current task so /agentctl cancel cancels the run while this
+            # handler survives to report the outcome.
+            task = asyncio.create_task(
+                service.ask_deferred(
+                    collect,
+                    subject_key=identity.subject_key,
+                    context_key=identity.context_key,
+                    conversation=identity.conversation,
+                )
+            )
         result = await task
         await _deliver_result(bot, event, result, identity)
     except asyncio.CancelledError as exc:
@@ -662,6 +701,33 @@ async def handle_agentctl(
         await _report_failure(bot, event, exc)
 
 
+async def _room_access(
+    bot: Bot,
+    event: Event,
+    identity: ChatIdentity,
+) -> bool:
+    """Superusers and the same whitelist that gates normal questions."""
+
+    if await SUPERUSER(bot, event):
+        return True
+    return is_identity_allowed(
+        identity,
+        allowed_groups=plugin_config.agent_chat_allowed_groups,
+        allowed_users=plugin_config.agent_chat_allowed_users,
+    )
+
+
+async def _require_room_access(
+    bot: Bot,
+    event: Event,
+    identity: ChatIdentity,
+    *,
+    action: str,
+) -> None:
+    if not await _room_access(bot, event, identity):
+        raise InputError(f"你没有{action}的权限")
+
+
 async def _execute_agent_room(
     bot: Bot,
     event: Event,
@@ -672,6 +738,12 @@ async def _execute_agent_room(
 ) -> None:
     await _adopt_pending_reload()
     context = identity.context_key
+    if command == "ask":
+        await _require_room_access(bot, event, identity, action="使用 Agent Room 提问")
+    elif command == "status":
+        await _require_room_access(bot, event, identity, action="查看 Agent Room 状态")
+    elif not await SUPERUSER(bot, event):
+        raise InputError("该 Agent Room 管理命令仅超级用户可用")
     if command == "new":
         room = await service.create_room(context, value or "room")
         warning = await _room_rule_warning(identity, room.profile)
@@ -685,6 +757,30 @@ async def _execute_agent_room(
             await _send_plain_text(bot, event, "当前没有活跃的 Agent Room")
         else:
             await _send_plain_text(bot, event, status_text)
+    elif command == "list":
+        rooms = await service.list_rooms(context)
+        if not rooms:
+            await _send_plain_text(bot, event, "本会话没有 Agent Room")
+        else:
+            lines = ["本会话 Agent Room（新→旧）："]
+            for room, legacy in rooms:
+                mark = "legacy" if legacy else room.status
+                lines.append(
+                    f"[{mark}] {room.name}  id={room.id[:8]}  profile={room.profile}"
+                )
+            lines.append("用 /ar delete <ID 前缀> 立即删除指定 Room")
+            await _send_plain_text(bot, event, "\n".join(lines))
+    elif command == "delete":
+        if not value:
+            raise InputError("用法：/agent_room delete <ID 前缀>")
+        deleted = await service.delete_room(context, value)
+        note = "；之后触发词将回退为无记忆回答" if deleted.status == "active" else ""
+        await _send_plain_text(
+            bot,
+            event,
+            f"Agent Room 已删除：{deleted.name}（id {deleted.id[:8]}），"
+            f"消息与缓存图片已清理{note}",
+        )
     elif command == "compact":
         task = asyncio.create_task(
             service.compact_room(
@@ -737,7 +833,9 @@ async def _execute_agent_room(
         result = await task
         await _deliver_result(bot, event, result, identity)
     else:
-        raise InputError("可用命令：new、ask、use、status、compact、clear、close")
+        raise InputError(
+            "可用命令：new、ask、use、status、compact、clear、close、list、delete"
+        )
 
 
 @agent_room.handle()
@@ -746,17 +844,47 @@ async def handle_agent_room(
     event: Event,
     result: Arparma = AlconnaMatches(),  # noqa: B008 - NoneBot dependency injection
 ) -> None:
-    command, value = command_parts(result.all_matched_args.get("parts") or ())
-    command = command or "status"
+    await _handle_room_command(bot, event, result)
+
+
+@ar.handle()
+async def handle_agent_room_alias(
+    bot: Bot,
+    event: Event,
+    result: Arparma = AlconnaMatches(),  # noqa: B008 - NoneBot dependency injection
+) -> None:
+    await _handle_room_command(bot, event, result)
+
+
+async def _handle_room_command(
+    bot: Bot,
+    event: Event,
+    result: Arparma,
+) -> None:
+    await _adopt_pending_reload()
+    parts = result.all_matched_args.get("parts") or ()
+    tokens = [str(item) for item in parts if isinstance(item, str)]
     identity = resolve_chat_identity(bot, event)
     if identity is None:
         await _send_plain_text(bot, event, "当前会话类型不支持该命令")
+        return
+    # A bare command or free text is an unlisted user's stray message; stay
+    # silent like the free-form trigger path instead of answering every attempt.
+    # Only a deliberate subcommand earns a permission notice.
+    if (
+        not tokens or tokens[0].lower() not in ROOM_SUBCOMMANDS
+    ) and not await _room_access(bot, event, identity):
         return
     try:
         message = await UniMessage.of(event.get_message(), bot=bot).attach_reply(
             event=event,
             bot=bot,
         )
+        command, value = room_command_parts(parts)
+        if not command:
+            # Bare `/ar` replying to a message (or carrying media) is an
+            # implicit ask; a plain bare `/ar` shows status.
+            command = "ask" if reply_of(message) is not None else "status"
         await _execute_agent_room(bot, event, message, command, value, identity)
     except asyncio.CancelledError as exc:
         await _report_failure(bot, event, exc)

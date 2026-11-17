@@ -85,10 +85,17 @@ class MatcherPermissionTests(unittest.IsolatedAsyncioTestCase):
                     else SupportScope.qq_client
                 )
                 self.target.return_value = Target("12345", private=True, scope=scope)
-                for command in (self.matchers.agentctl, self.matchers.agent_room):
+                for command in (self.matchers.agentctl,):
                     self.assertEqual(
                         await command.permission(self.bot, self.event), expected
                     )
+                # /agent_room no longer gates at the matcher level: the handler
+                # splits ask/status (whitelist) from management (superuser), so
+                # an empty Permission must admit everyone here.
+                self.assertTrue(
+                    await self.matchers.agent_room.permission(self.bot, self.event)
+                )
+                self.assertTrue(await self.matchers.ar.permission(self.bot, self.event))
                 self.assertEqual(
                     await self.matchers._should_trigger(self.bot, self.event),
                     expected,
@@ -137,6 +144,8 @@ class MatcherPermissionTests(unittest.IsolatedAsyncioTestCase):
                 "/agentctl@mybot status",
                 "/agentctl@otherbot status",
                 "/agent_room ask hello",
+                "/ar ask hello",
+                "/ar hello",
             ):
                 with self.subTest(text=text):
                     self.event.get_plaintext.return_value = text

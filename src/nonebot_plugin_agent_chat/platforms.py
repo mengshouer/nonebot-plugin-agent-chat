@@ -266,6 +266,35 @@ def answer_format_for(scope: str) -> AnswerFormat:
     return _platform_facts(scope).answer_format
 
 
+def is_legacy_context_key(candidate: str, current: str) -> bool:
+    """Whether ``candidate`` is a group key from before the asker was dropped.
+
+    Upgraded deployments keep old Rooms under keys that still contain ``user``.
+    Treating them as part of the same conversation lets the management commands
+    list and delete them; private keys are unaffected because they still carry
+    the asker. Only the conversation fields are compared, so a future key
+    version or extra field cannot make old Rooms unreachable.
+    """
+
+    try:
+        old = json.loads(candidate)
+        new = json.loads(current)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    if "user" not in old or "user" in new:
+        return False
+    if any(
+        field not in old or field not in new for field in ("bot", "scope", "target")
+    ):
+        return False
+    return all(
+        old.get(field) == new.get(field)
+        for field in ("bot", "scope", "target", "isolation")
+    )
+
+
 def _encode(fields: Mapping[str, Any]) -> str:
     """Canonical, self-describing key: stable, readable and JSON-escaped."""
 
@@ -341,12 +370,16 @@ class ChatIdentity:
 
     @property
     def context_key(self) -> str:
-        """Conversation identity used for rooms and concurrency contexts."""
+        """Conversation identity used for rooms and concurrency contexts.
+
+        A group or channel conversation is shared by everyone in it, so the
+        asker is not part of the key there. A private chat is scoped to the
+        individual user, because the same target id means a different person.
+        """
 
         fields: dict[str, Any] = {
             "bot": self.bot_id,
             "scope": self.scope,
-            "user": self.user_id,
             "target": {
                 "channel": self.channel,
                 "id": self.target_id,
@@ -354,6 +387,8 @@ class ChatIdentity:
                 "private": self.private,
             },
         }
+        if self.private:
+            fields["user"] = self.user_id
         if self.isolation:
             fields["isolation"] = self.isolation
         return _encode(fields)

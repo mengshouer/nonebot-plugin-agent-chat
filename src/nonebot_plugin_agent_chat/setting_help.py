@@ -58,7 +58,14 @@ SETTING_HELP: dict[str, str] = {
     "AGENT_CHAT_PRIORITY": (
         "自由提问 matcher 的优先级（数字越小越先处理）；注册期读取，改动需重启"
     ),
-    "AGENT_CHAT_ROOM_ENABLED": "是否启用 Agent Room 多轮持久会话（仅 superuser 可用）",
+    "AGENT_CHAT_ROOM_ENABLED": (
+        "是否启用 Agent Room 多轮持久会话（管理命令仅 superuser；"
+        "放行用户可用 /ar 提问）"
+    ),
+    "AGENT_CHAT_ROOM_AUTO_ASK": (
+        "已有活跃 Room 时，让触发词/@bot/私聊自动回复改走 Room；"
+        "无 Room 时静默回退为无记忆回答"
+    ),
     "AGENT_CHAT_ROOM_COMPACT_THRESHOLD_PERCENT": (
         "Room 自动压缩上下文的窗口占用百分比阈值（20–95）"
     ),

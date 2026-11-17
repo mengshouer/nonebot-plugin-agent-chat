@@ -895,6 +895,17 @@ class AgentChatService:
             root = self._active_root()
             return await self.rooms.new_room(context_key, name, root.name)
 
+    async def list_rooms(self, context_key: str) -> list[tuple[AgentRoom, bool]]:
+        self.rooms.ensure_enabled()
+        return await self.rooms.list_rooms(context_key)
+
+    async def delete_room(self, context_key: str, prefix: str) -> AgentRoom:
+        self.rooms.ensure_enabled()
+        # Same ordering guarantee as the other management operations: do not
+        # delete a Room while its turn is still appending history.
+        async with self.rooms.context_lock(context_key):
+            return await self.rooms.delete_room(context_key, prefix)
+
     async def room_status(self, context_key: str) -> AgentRoom | None:
         self.rooms.ensure_enabled()
         return await self.rooms.status(context_key)

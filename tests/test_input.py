@@ -14,6 +14,7 @@ from nonebot_plugin_agent_chat.images import (
     validate_remote_url,
 )
 from nonebot_plugin_agent_chat.input import (
+    AGENT_ROOM_ALIAS,
     AGENT_ROOM_COMMAND,
     AGENTCTL_COMMAND,
     RESERVED_CONTROL_COMMANDS,
@@ -23,6 +24,7 @@ from nonebot_plugin_agent_chat.input import (
     is_other_bot_command,
     is_reserved_control_text,
     remove_first_trigger,
+    room_command_parts,
     rule_target,
     strip_command_mention,
 )
@@ -51,7 +53,32 @@ class TriggerTests(unittest.TestCase):
     def test_control_command_is_reserved(self) -> None:
         self.assertTrue(is_reserved_control_text("/agentctl status"))
         self.assertTrue(is_reserved_control_text("agent_room ask hello"))
+        self.assertTrue(is_reserved_control_text("/ar hello"))
+        # A bare "ar" is ordinary text, so it must keep reaching the trigger
+        # matcher (for example private auto-reply on the word "ar").
+        self.assertFalse(is_reserved_control_text("ar help me"))
         self.assertFalse(is_reserved_control_text("explain /agentctl as text"))
+
+    def test_room_parts_treat_free_text_as_an_implicit_ask(self) -> None:
+        self.assertEqual(room_command_parts(()), ("", ""))
+        self.assertEqual(room_command_parts(("STATUS",)), ("status", ""))
+        self.assertEqual(room_command_parts(("new", "my", "room")), ("new", "my room"))
+        # Not a subcommand: the whole text stays the question, case preserved.
+        self.assertEqual(
+            room_command_parts(("What", "is", "new?")), ("ask", "What is new?")
+        )
+        # A near-miss is a question on purpose: no fuzzy correction.
+        self.assertEqual(room_command_parts(("statsu",)), ("ask", "statsu"))
+        self.assertEqual(room_command_parts(("list",)), ("list", ""))
+        self.assertEqual(
+            room_command_parts(("delete", "abcd1234")), ("delete", "abcd1234")
+        )
+        # Non-text segments (e.g. an attached image) without text become an
+        # implicit ask rather than status.
+        self.assertEqual(room_command_parts((object(),)), ("ask", ""))
+        self.assertEqual(
+            room_command_parts(("ask", object(), "hello")), ("ask", "hello")
+        )
 
     def test_command_parts_splits_tokens(self) -> None:
         self.assertEqual(command_parts(()), ("", ""))
@@ -83,6 +110,8 @@ class TriggerTests(unittest.TestCase):
         for name in (AGENTCTL_COMMAND, AGENT_ROOM_COMMAND):
             self.assertIn(name, RESERVED_CONTROL_COMMANDS)
             self.assertIn(f"/{name}", RESERVED_CONTROL_COMMANDS)
+        self.assertIn(f"/{AGENT_ROOM_ALIAS}", RESERVED_CONTROL_COMMANDS)
+        self.assertNotIn(AGENT_ROOM_ALIAS, RESERVED_CONTROL_COMMANDS)
 
     def test_other_bot_commands_are_detected(self) -> None:
         self.assertTrue(is_other_bot_command("/llm@otherbot hi", "mybot"))

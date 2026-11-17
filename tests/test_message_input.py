@@ -378,7 +378,6 @@ class IdentityResolutionTests(unittest.TestCase):
                     "parent_id": "",
                     "private": False,
                 },
-                "user": "20000",
                 "v": 1,
             },
         )
@@ -450,7 +449,6 @@ class IdentityResolutionTests(unittest.TestCase):
                     "parent_id": "",
                     "private": False,
                 },
-                "user": "42",
                 "v": 1,
             },
         )

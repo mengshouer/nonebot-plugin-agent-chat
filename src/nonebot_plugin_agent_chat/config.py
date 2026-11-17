@@ -31,6 +31,9 @@ class Config(BaseSettings):
     agent_chat_priority: int = Field(default=20, ge=1)
 
     agent_chat_room_enabled: bool = False
+    # Route messages that already trigger the bot into the active Room instead
+    # of the stateless path; requires agent_chat_room_enabled and an active Room.
+    agent_chat_room_auto_ask: bool = False
     agent_chat_room_compact_threshold_percent: int = Field(default=80, ge=20, le=95)
     agent_chat_room_retention_days: int = Field(default=30, ge=1)
     agent_chat_room_image_retention_days: int = Field(default=7, ge=1)

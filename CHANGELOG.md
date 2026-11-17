@@ -2,11 +2,23 @@
 
 ## [Unreleased]
 
+### 新增
+
+- Agent Room 支持群聊轻量使用：新增短别名 `/ar`（与 `/agent_room` 完全等价，`ask` 可省略），并新增 `AGENT_CHAT_ROOM_AUTO_ASK` 开关，让原本触发 bot 的消息在已有活跃 Room 时自动带记忆回答；无 Room 时静默回退为无记忆回答。
+- 新增 `/agent_room list` 与 `/agent_room delete <ID 前缀>`（superuser）：列出本会话的 Room（含已关闭与升级前的 legacy 键），按唯一前缀立即删除指定 Room、消息与缓存图片。
+
 ### 变更
 
+- Agent Room 权限拆分：`ask` 与只读 `status` 对已放行会话开放（私聊匹配 `AGENT_CHAT_ALLOWED_USERS`、群聊匹配 `AGENT_CHAT_ALLOWED_GROUPS`，与 `/llm` 一致），`new`/`use`/`compact`/`clear`/`close`/`list`/`delete` 仍仅 superuser；此前 `/agent_room` 全部子命令仅 superuser。未放行用户发裸命令或纯文本会被静默忽略，只有显式子命令才提示无权限。
+- Room 的会话键在群聊/频道/话题中不再包含提问者：同一群或 topic 共用一个 Room（行为与文档一致），私聊仍为每人独立一份；同一 Room 忙时其他成员会被拒绝。
 - 整次运行的安全超时 `AGENT_CHAT_RUN_TIMEOUT_SECONDS` 默认改为 `0`（关闭，可显式开启）；排队等待并发槽和 Room 管理锁不再挤占执行预算，排队超时单独记为 `run_queue_timeout`。
 - Profile 的 `request_timeout_seconds` 默认从 `120` 改为 `300`，并检测模型实际进展而不只检测网络数据；正文、reasoning、工具参数和搜索阶段推进续期，空心跳与重复状态不续期。已有显式配置继续按原值生效，需自行更新。
 - 模型请求或执行超时后交付已生成的安全正文，附上未完成提示并设置 `RunResult.partial=True`，不再 retry/fallback；元数据记为 `completed` / `run_timeout_partial`，Room 保存带标记的回答。手动取消和 shutdown 仍不交付部分结果。
+
+### 升级注意
+
+- 旧版本创建的**群** Room 使用包含提问者的旧键，不会被自动迁移或自动关闭：数据仍在，但 bot 不再按普通 Room 使用。它们会以 `[legacy]` 出现在 `/agent_room list` 中，可用 `/agent_room delete <ID 前缀>` 清理；想保留历史请手动迁移或重新 `/agent_room new`。私聊 Room 不受影响。
+- 显式配置的 `AGENT_CHAT_RUN_TIMEOUT_SECONDS=180` 与 Profile 中的 `request_timeout_seconds=120` 仍会覆盖新默认值，不会自动迁移。
 
 ## [0.1.3] - 2026-10-14
 

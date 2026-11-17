@@ -10,13 +10,23 @@ from .platforms import ChatIdentity, scope_value
 
 AGENTCTL_COMMAND = "agentctl"
 AGENT_ROOM_COMMAND = "agent_room"
+# Short alias of AGENT_ROOM_COMMAND; both parse through the same handler.
+AGENT_ROOM_ALIAS = "ar"
+ROOM_SUBCOMMANDS = frozenset(
+    {"new", "ask", "use", "status", "compact", "clear", "close", "list", "delete"}
+)
 
 # Both the Alconna matchers (matchers.py) and the reserved-text guard derive from
-# these two names, so a rename cannot leave them out of sync.
+# these names, so a rename cannot leave them out of sync. The long commands are
+# reserved with and without the prefix because OneBot users often omit it; the
+# short alias is reserved only in slash form, since a bare "ar" is ordinary text.
 RESERVED_CONTROL_COMMANDS = frozenset(
-    name
-    for command in (AGENTCTL_COMMAND, AGENT_ROOM_COMMAND)
-    for name in (command, f"/{command}")
+    {f"/{AGENT_ROOM_ALIAS}"}
+    | {
+        name
+        for command in (AGENTCTL_COMMAND, AGENT_ROOM_COMMAND)
+        for name in (command, f"/{command}")
+    }
 )
 
 _TELEGRAM_COMMAND_MENTION = re.compile(r"^/([A-Za-z0-9_]+)@([A-Za-z0-9_]+)$")
@@ -125,6 +135,25 @@ def command_parts(raw: Iterable[object]) -> tuple[str, str]:
     if not tokens:
         return "", ""
     return tokens[0].lower(), " ".join(tokens[1:]).strip()
+
+
+def room_command_parts(raw: Iterable[object]) -> tuple[str, str]:
+    """Split ``/agent_room`` tokens, treating free text as an implicit ``ask``.
+
+    Only an exact subcommand name (case-insensitive) selects a subcommand;
+    everything else is the question, keeping its original case. There is no
+    fuzzy correction: a mistyped subcommand becomes a paid model question.
+    """
+
+    items = list(raw)
+    tokens = [str(item) for item in items if isinstance(item, str)]
+    if not tokens:
+        # Non-text segments (e.g. `/ar [图片]`) mean an image-only question,
+        # whereas a truly bare `/ar` defaults to showing status.
+        return ("ask", "") if items else ("", "")
+    if tokens[0].lower() in ROOM_SUBCOMMANDS:
+        return tokens[0].lower(), " ".join(tokens[1:]).strip()
+    return "ask", " ".join(tokens).strip()
 
 
 def compose_prompt(current_text: str, quoted_text: str, max_reply_chars: int) -> str:

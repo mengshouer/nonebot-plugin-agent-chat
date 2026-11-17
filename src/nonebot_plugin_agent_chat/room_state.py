@@ -11,6 +11,7 @@ from .errors import RoomError
 from .image_cache import RoomImageCache
 from .images import ImageBudget
 from .models import AgentImage, AgentMessage, MessageRole
+from .platforms import is_legacy_context_key
 from .storage import AgentRoom, AgentStore, StoredImage, StoredMessage
 
 
@@ -73,6 +74,37 @@ class RoomState:
         room = await self.store.active_room(context_key)
         if room is None:
             raise RoomError("当前会话没有活跃的 Agent Room")
+        return room
+
+    async def list_rooms(self, context_key: str) -> list[tuple[AgentRoom, bool]]:
+        """Rooms of this conversation, newest first, plus a legacy flag."""
+
+        listed: list[tuple[AgentRoom, bool]] = []
+        for room in await self.store.all_rooms():
+            if room.context_key == context_key:
+                listed.append((room, False))
+            elif is_legacy_context_key(room.context_key, context_key):
+                listed.append((room, True))
+        return listed
+
+    async def delete_room(self, context_key: str, prefix: str) -> AgentRoom:
+        """Delete one Room of this conversation by unique id prefix."""
+
+        prefix = prefix.strip().lower()
+        if not prefix:
+            raise RoomError("请提供 Agent Room ID 前缀")
+        matches = [
+            room
+            for room, _legacy in await self.list_rooms(context_key)
+            if room.id.lower().startswith(prefix)
+        ]
+        if not matches:
+            raise RoomError("没有匹配的 Agent Room ID")
+        if len(matches) > 1:
+            raise RoomError("Agent Room ID 前缀不唯一")
+        room = matches[0]
+        paths = await self.store.delete_room(room.id)
+        await self.image_cache.delete(paths)
         return room
 
     async def stored_messages(self, room_id: str) -> list[StoredMessage]:

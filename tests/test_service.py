@@ -1006,6 +1006,81 @@ class ServiceGuardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.text, "answer")
             run.assert_awaited_once()
 
+    async def test_room_list_and_delete_cover_legacy_group_keys(self) -> None:
+        """Pre-upgrade rooms stay reachable for listing and deletion."""
+
+        import json as jsonlib
+
+        from nonebot_plugin_alconna.uniseg import SupportScope, Target
+
+        from nonebot_plugin_agent_chat.platforms import identity_from_target
+
+        self.service.config.agent_chat_room_enabled = True
+        group = Target("625355153", private=False, scope=SupportScope.qq_client)
+        member = identity_from_target(bot_id="99", user_id="111", target=group)
+        assert member is not None
+        current = member.context_key
+        legacy = jsonlib.dumps({**jsonlib.loads(current), "user": "111"})
+
+        old = await self.service.create_room(legacy, "old-room")
+        listed = await self.service.list_rooms(current)
+        self.assertEqual(
+            [(room.name, flag) for room, flag in listed], [("old-room", True)]
+        )
+        self.assertIsNone(await self.service.room_status(current))
+
+        deleted = await self.service.delete_room(current, old.id[:8])
+        self.assertEqual(deleted.id, old.id)
+        self.assertEqual(await self.service.list_rooms(current), [])
+        self.assertIsNone(await self.service.room_status(legacy))
+
+        with self.assertRaises(RoomError):
+            await self.service.delete_room(current, "ffffffff")
+
+    async def test_room_management_is_scoped_to_the_conversation(self) -> None:
+        self.service.config.agent_chat_room_enabled = True
+        room = await self.service.create_room("ctx-a", "work")
+        self.assertEqual(await self.service.list_rooms("ctx-b"), [])
+        with self.assertRaises(RoomError):
+            await self.service.delete_room("ctx-b", room.id[:8])
+        self.assertIsNotNone(await self.service.room_status("ctx-a"))
+
+    async def test_room_delete_removes_the_active_room(self) -> None:
+        self.service.config.agent_chat_room_enabled = True
+        room = await self.service.create_room("ctx-delete", "work")
+        await self.service.delete_room("ctx-delete", room.id)
+        self.assertIsNone(await self.service.room_status("ctx-delete"))
+
+    async def test_group_room_is_shared_across_askers(self) -> None:
+        """One Room per group: a member sees and extends another's history."""
+
+        from nonebot_plugin_alconna.uniseg import SupportScope, Target
+
+        from nonebot_plugin_agent_chat.platforms import identity_from_target
+
+        self.service.config.agent_chat_room_enabled = True
+        self.service.config.agent_chat_user_cooldown_seconds = 0
+        group = Target("625355153", private=False, scope=SupportScope.qq_client)
+        first = identity_from_target(bot_id="99", user_id="111", target=group)
+        second = identity_from_target(bot_id="99", user_id="222", target=group)
+        assert first is not None and second is not None
+
+        room = await self.service.create_room(first.context_key, "shared")
+        self.assertIsNotNone(await self.service.room_status(second.context_key))
+        result = RunResult("answer", [], Usage(), 1, 0, 0, "primary")
+        with patch.object(self.service, "_run_profile", return_value=result):
+            response = await self.service.ask_room(
+                CollectedInput("question from another member"),
+                subject_key=second.subject_key,
+                context_key=second.context_key,
+            )
+        self.assertEqual(response.text, "answer")
+        history = await self.service.store.room_history(room.id)
+        self.assertEqual(
+            [message.text for message in history],
+            ["question from another member", "answer"],
+        )
+
     async def test_room_profile_can_be_switched_keeping_history(self) -> None:
         self.service.config.agent_chat_room_enabled = True
         (self.profiles / "other.json").write_text(

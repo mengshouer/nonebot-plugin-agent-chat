@@ -492,6 +492,41 @@ class AgentStore:
             compactions=int(row["compactions"] or 0),
         )
 
+    async def all_rooms(self) -> list[AgentRoom]:
+        """Every Room, newest first; callers filter by conversation."""
+
+        cursor = await self._db().execute(
+            """
+            SELECT id, context_key, name, profile, status, created_at, updated_at,
+                summary, context_tokens, compactions
+            FROM rooms ORDER BY created_at DESC
+            """
+        )
+        rows = list(await cursor.fetchall())
+        await cursor.close()
+        return [
+            AgentRoom(
+                id=str(row["id"]),
+                context_key=str(row["context_key"]),
+                name=str(row["name"]),
+                profile=str(row["profile"]),
+                status=str(row["status"]),
+                created_at=int(row["created_at"]),
+                updated_at=int(row["updated_at"]),
+                summary=str(row["summary"] or ""),
+                context_tokens=int(row["context_tokens"] or 0),
+                compactions=int(row["compactions"] or 0),
+            )
+            for row in rows
+        ]
+
+    async def delete_room(self, room_id: str) -> list[str]:
+        """Delete one Room; messages cascade and image paths are returned."""
+
+        paths = await self._room_image_paths(room_id)
+        await self._execute_write("DELETE FROM rooms WHERE id = ?", (room_id,))
+        return paths
+
     async def append_exchange(
         self,
         room_id: str,

@@ -14,6 +14,7 @@ from nonebot_plugin_agent_chat.platforms import (
     identity_from_target,
     is_directed_at_bot,
     is_identity_allowed,
+    is_legacy_context_key,
     isolation_for,
     max_image_pages_for,
     platform_entries,
@@ -104,7 +105,6 @@ class IdentityKeyTests(unittest.TestCase):
             {
                 "bot": "10000",
                 "scope": "QQClient",
-                "user": "20000",
                 "v": 1,
                 "target": {
                     "channel": False,
@@ -114,6 +114,33 @@ class IdentityKeyTests(unittest.TestCase):
                 },
             },
         )
+
+    def test_group_context_is_shared_but_private_is_per_user(self) -> None:
+        first = identity_for(user_id="20000", target_id="30000", scope="QQClient")
+        second = identity_for(user_id="20001", target_id="30000", scope="QQClient")
+        first_private = identity_for(
+            user_id="20000", target_id="20000", scope="QQClient", private=True
+        )
+        second_private = identity_for(
+            user_id="20001", target_id="20001", scope="QQClient", private=True
+        )
+        # One Room per group: every member resolves to the same conversation.
+        self.assertEqual(first.context_key, second.context_key)
+        self.assertNotIn("user", json.loads(first.context_key))
+        # Private rooms stay per person.
+        self.assertNotEqual(first_private.context_key, second_private.context_key)
+        self.assertEqual(json.loads(first_private.context_key)["user"], "20000")
+
+    def test_legacy_key_matching_uses_the_conversation_fields(self) -> None:
+        current = identity_for(target_id="30000", scope="QQClient").context_key
+        old = json.loads(current)
+        old["user"] = "20000"
+        old["v"] = 0  # a future key version must not hide old Rooms
+        self.assertTrue(is_legacy_context_key(json.dumps(old), current))
+        other_group = identity_for(target_id="40000", scope="QQClient").context_key
+        self.assertFalse(is_legacy_context_key(json.dumps(old), other_group))
+        # A key that already dropped the asker is not a legacy key.
+        self.assertFalse(is_legacy_context_key(current, current))
 
     def test_isolation_separates_conversations(self) -> None:
         topic = identity_for(
