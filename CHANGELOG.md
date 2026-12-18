@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-18
+
 ### 新增
 
 - Agent Room 支持群聊轻量使用：新增短别名 `/ar`（与 `/agent_room` 完全等价，`ask` 可省略），并新增 `AGENT_CHAT_ROOM_AUTO_ASK` 开关，让原本触发 bot 的消息在已有活跃 Room 时自动带记忆回答；无 Room 时静默回退为无记忆回答。
