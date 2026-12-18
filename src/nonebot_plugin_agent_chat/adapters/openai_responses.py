@@ -63,10 +63,12 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
                     output.extend(message.native_items)
                     continue
                 if message.text:
-                    content: str | list[dict[str, str]] = message.text
+                    assistant_content: str | list[dict[str, str]] = message.text
                     if compatibility_mode:
-                        content = [{"type": "input_text", "text": message.text}]
-                    output.append({"role": "assistant", "content": content})
+                        assistant_content = [
+                            {"type": "input_text", "text": message.text}
+                        ]
+                    output.append({"role": "assistant", "content": assistant_content})
                 for call in message.tool_calls:
                     output.append(
                         {

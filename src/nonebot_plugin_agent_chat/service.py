@@ -796,8 +796,7 @@ class AgentChatService:
                     raise
                 fallback_names = [item.name for item in candidates[index + 1 :]]
                 logger.warning(
-                    "Profile %s failed (%s, status=%s); trying fallback "
-                    "candidates: %s",
+                    "Profile %s failed (%s, status=%s); trying fallback candidates: %s",
                     candidate.name,
                     exc.error_type,
                     exc.status_code,

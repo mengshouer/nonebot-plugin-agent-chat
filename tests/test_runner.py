@@ -109,9 +109,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             RunnerLimits(max_searches=4),
             budget=budget,
         )
-        await backup_runner.run(
-            [AgentMessage(role=MessageRole.USER, text="question")]
-        )
+        await backup_runner.run([AgentMessage(role=MessageRole.USER, text="question")])
         self.assertEqual(backup.remaining_searches, [4])
 
     async def test_tool_loop_and_usage(self) -> None:
