@@ -40,6 +40,7 @@ PROFILE_FIELD_HELP: dict[str, str] = {
     "show_sources_text": "文本来源页脚开关；留空跟随全局",
     "show_sources_image": "图片来源页脚开关；留空跟随全局",
     "responses_store": "是否让服务端保存响应（openai-responses 的 store 参数）",
+    "responses_compatibility_mode": "兼容只支持核心 Responses 字段的网关",
     "fallback_profiles": "失败时依次尝试的 profile（最多 2 个，不递归）",
     "enabled_tools": "显式启用的本地只读工具名",
     "context_window": "模型最大上下文窗口（token 数，默认 200000）",

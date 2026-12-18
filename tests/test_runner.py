@@ -7,6 +7,7 @@ from nonebot_plugin_agent_chat.errors import ProviderError, ProviderIncompleteEr
 from nonebot_plugin_agent_chat.hooks import HookRegistry, RunContext
 from nonebot_plugin_agent_chat.models import (
     AgentMessage,
+    MessageRole,
     ModelTurn,
     ProviderProfile,
     Source,
@@ -70,6 +71,49 @@ class FakeAdapter(ProtocolAdapter):
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rejected_hosted_search_releases_budget_for_fallback(self) -> None:
+        profile = ProviderProfile.model_validate(
+            {
+                "protocol": "openai-responses",
+                "model": "test",
+                "capabilities": {"tools": True},
+                "search_mode": "builtin_web_search",
+            }
+        )
+        tools = ToolRegistry()
+        budget = RunnerBudget()
+        rejected = FakeAdapter(
+            [ProviderError("bad request", status_code=400)],
+            profile,
+        )
+        first_runner = AgentRunner(
+            rejected,
+            tools,
+            [],
+            ToolContext("primary", profile),
+            RunnerLimits(max_searches=4),
+            budget=budget,
+        )
+        with self.assertRaises(ProviderError):
+            await first_runner.run(
+                [AgentMessage(role=MessageRole.USER, text="question")]
+            )
+
+        self.assertEqual(budget.searches, 0)
+        backup = FakeAdapter([ModelTurn(text="answer")], profile)
+        backup_runner = AgentRunner(
+            backup,
+            tools,
+            [],
+            ToolContext("backup", profile),
+            RunnerLimits(max_searches=4),
+            budget=budget,
+        )
+        await backup_runner.run(
+            [AgentMessage(role=MessageRole.USER, text="question")]
+        )
+        self.assertEqual(backup.remaining_searches, [4])
+
     async def test_tool_loop_and_usage(self) -> None:
         profile = ProviderProfile.model_validate(
             {

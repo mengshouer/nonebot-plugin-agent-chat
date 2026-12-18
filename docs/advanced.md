@@ -32,6 +32,7 @@ nonebot-agent-chat --reload
 | `reasoning_effort` | `provider_default` / `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` |
 | `search_mode` | `off` / `builtin_web_search` / `exa` |
 | `responses_store` | Responses 响应存储开关，默认 `false` |
+| `responses_compatibility_mode` | 兼容只支持核心 Responses 字段的网关；省略可选工具控制、来源 `include` 和 reasoning summary；搜索调用次数仍由本地检查，但不再由服务端 `max_tool_calls` 限制 |
 | `system_prompt` / `system_prompt_file` | 内联提示词或 Prompt 目录中的 Markdown 文件 |
 | `context_window` | 模型最大上下文窗口（token 数，默认 `200000`；仅用于插件计算压缩时机，不改变服务商真实限制） |
 | `fallback_profiles` | 非递归的候选 Profile ID 列表 |
@@ -45,12 +46,12 @@ Prompt 优先级：非空 `system_prompt` → `system_prompt_file` → 全局默
 
 文件使用 UTF-8 Markdown，不支持模板。全局文件不存在时使用内置提示词，存在但为空表示不使用提示词；显式引用文件缺失或编码错误会导致重载失败。路径必须在 Prompt 目录内，不能通过绝对路径或 `..` 越界。修改后重载生效，运行中的请求保留原快照。
 
-`/agentctl use <profile>` 临时全局覆盖，重启恢复默认配置。Room 绑定独立持久化，不跟随全局切换。fallback 不发生在可见输出、本地工具执行或不可重试错误之后；Room 不自动换用其他 Profile。
+`/agentctl use <profile>` 临时全局覆盖，重启恢复默认配置。Room 绑定独立持久化，不跟随全局切换。Room 提问从当前绑定 profile 开始，按它的 `fallback_profiles` 尝试备用 profile；切换只对当前请求生效，不改写 Room 绑定。模型返回 HTTP 错误时，只要尚未生成可见正文且未执行本地工具，也会尝试 fallback（包括不会重试的 HTTP 4xx）；这只决定是否换 profile，原 profile 是否重试仍按错误的 `retriable` 属性判断。已有可见正文或本地工具执行后不切换。
 
 ## 超时与部分回答
 
 - `AGENT_CHAT_RUN_TIMEOUT_SECONDS` 默认 `0`：不因总耗时长而中断正在推进的任务。显式设为正数可开启安全总时长上限；等待全局并发槽和 Room 管理锁共用一份排队预算，拿到锁后重新获得完整执行预算。并发满额和 Room 忙时仍按原规则直接拒绝新请求，不新增无界队列。队列超时记为 `run_queue_timeout`，执行超时记为 `run_timeout`。
-- Profile 的 `request_timeout_seconds` 默认 `300` 秒，同时限制网络读写等待和单次模型请求的**无实际进展时间**。正文、reasoning delta、工具参数和新的搜索阶段会刷新计时；空 SSE 心跳和重复状态不会。思考内容仅用于判断活性，不展示或额外持久化。完全静默的深度思考也受此限制，可按 Profile 显式调高，不按 effort 隐式放大。
+- Profile 的 `request_timeout_seconds` 默认 `300` 秒，同时限制网络读写等待和单次模型请求的**无实际进展时间**。正文、reasoning delta、工具参数和新的搜索阶段会刷新计时；空 SSE 心跳和重复状态不会。思考内容不展示，仅在兼容工具续轮时按 provider 的原始字段回传。完全静默的深度思考也受此限制，可按 Profile 显式调高，不按 effort 隐式放大。
 - 轮数、工具调用、搜索次数和输出 token 预算仍生效；本地工具继续使用 `AGENT_CHAT_TOOL_TIMEOUT_SECONDS`。自定义 hook/工具代码仍是可信扩展，应自行保证可取消且不阻塞 event loop。
 - 模型请求超时或执行硬上限触发时，若已有可展示正文，会交付已完成轮次及当前 stream 的已生成正文，并追加 `[回答因执行超时未完成]`，不再重试或切换 fallback，也不会执行未完成的工具调用。`RunResult.partial=True`，元数据记录 `completed` 与 `run_timeout_partial`；尚未收到的 token 用量不估填。
 - Room 保存本次提问和带标记的部分回答，便于追问；超时后的回答不再触发额外压缩请求。若正文已完成，之后可选的自动压缩触及硬上限不会丢弃该回答。手动取消及 shutdown 不转成部分成功；无正文的超时仍报错、不写入空 assistant 消息。

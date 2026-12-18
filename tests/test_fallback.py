@@ -7,7 +7,13 @@ from pathlib import Path
 
 from nonebot_plugin_agent_chat.config import Config
 from nonebot_plugin_agent_chat.errors import ProviderError, ProviderIncompleteError
-from nonebot_plugin_agent_chat.models import AgentImage, AgentMessage, RunResult, Usage
+from nonebot_plugin_agent_chat.models import (
+    AgentImage,
+    AgentMessage,
+    MessageRole,
+    RunResult,
+    Usage,
+)
 from nonebot_plugin_agent_chat.paths import StoragePaths
 from nonebot_plugin_agent_chat.profiles import LoadedProfile
 from nonebot_plugin_agent_chat.runner import RunnerBudget
@@ -97,6 +103,31 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.text, "ok")
             self.assertEqual(service.attempts, ["primary", "primary", "backup"])
             self.assertEqual(len({id(value) for value in service.budgets}), 1)
+
+    async def test_http_400_falls_back_without_retrying_primary(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            service = self._service(
+                directory,
+                {
+                    "primary": [
+                        ProviderError(
+                            "BadRequestError",
+                            status_code=400,
+                            error_type="BadRequestError",
+                        )
+                    ],
+                    "backup": [RunResult("ok", [], Usage(), 1, 0, 0)],
+                },
+            )
+
+            result = await service._run_with_fallback(
+                service.profiles.get("primary"),
+                [AgentMessage(role=MessageRole.USER, text="question")],
+            )
+
+            self.assertEqual(result.text, "ok")
+            self.assertEqual(service.attempts, ["primary", "backup"])
 
     async def test_non_retriable_provider_error_does_not_retry(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

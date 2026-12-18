@@ -243,6 +243,18 @@ class AgentRunner:
                     remaining_searches,
                 )
             except ProviderError as exc:
+                if (
+                    hosted_search_reservation
+                    and exc.status_code is not None
+                    and 400 <= exc.status_code < 500
+                    and not exc.retriable
+                    and not exc.emitted_text
+                    and not visible_parts
+                ):
+                    # The provider rejected the request before accepting its
+                    # hosted-search tools, so a fallback may use this budget.
+                    self.budget.searches -= hosted_search_reservation
+                    self._search_reservation = 0
                 # Retrying after a local tool ran could duplicate side effects in
                 # future extensions, even though MVP tools are read-only.
                 exc.emitted_text = exc.emitted_text or bool(visible_parts)

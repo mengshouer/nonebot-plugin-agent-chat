@@ -38,7 +38,11 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
         self.client = AsyncOpenAI(**kwargs)
 
     @staticmethod
-    def _input(messages: list[AgentMessage]) -> list[dict[str, Any]]:
+    def _input(
+        messages: list[AgentMessage],
+        *,
+        compatibility_mode: bool = False,
+    ) -> list[dict[str, Any]]:
         output: list[dict[str, Any]] = []
         for message in messages:
             if message.role is MessageRole.USER:
@@ -59,7 +63,10 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
                     output.extend(message.native_items)
                     continue
                 if message.text:
-                    output.append({"role": "assistant", "content": message.text})
+                    content: str | list[dict[str, str]] = message.text
+                    if compatibility_mode:
+                        content = [{"type": "input_text", "text": message.text}]
+                    output.append({"role": "assistant", "content": content})
                 for call in message.tool_calls:
                     output.append(
                         {
@@ -100,7 +107,7 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
             return None
         mapped = "none" if effort == ReasoningEffort.OFF else effort.value
         result = {"effort": mapped}
-        if mapped != "none":
+        if mapped != "none" and not self.profile.responses_compatibility_mode:
             result["summary"] = "auto"
         return result
 
@@ -220,7 +227,10 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
 
         request: dict[str, Any] = {
             "model": self.profile.model,
-            "input": self._input(messages),
+            "input": self._input(
+                messages,
+                compatibility_mode=self.profile.responses_compatibility_mode,
+            ),
             "stream": True,
             "store": self.profile.responses_store,
             "max_output_tokens": self.profile.max_output_tokens,
@@ -238,16 +248,17 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
             request["reasoning"] = reasoning
         if request_tools:
             request["tools"] = request_tools
-            request["tool_choice"] = "auto"
-            request["parallel_tool_calls"] = False
-        if hosted_search_enabled:
+            if not self.profile.responses_compatibility_mode:
+                request["tool_choice"] = "auto"
+                request["parallel_tool_calls"] = False
+        if hosted_search_enabled and not self.profile.responses_compatibility_mode:
             request["max_tool_calls"] = self.profile.max_builtin_tool_calls
             if remaining_searches is not None:
                 request["max_tool_calls"] = min(
                     request["max_tool_calls"],
                     remaining_searches,
                 )
-        if include:
+        if include and not self.profile.responses_compatibility_mode:
             request["include"] = include
 
         text_parts: list[str] = []

@@ -26,7 +26,7 @@ from .errors import (
     RoomError,
 )
 from .execution import run_timed_out
-from .fallback import MAX_FALLBACK_PROFILES, is_compatible
+from .fallback import MAX_FALLBACK_PROFILES, incompatibility_reason
 from .formatting import format_token_count
 from .hooks import HookRegistry, RunContext
 from .hooks import registry as hook_registry
@@ -686,6 +686,21 @@ class AgentChatService:
     def _can_retry(exc: ProviderError) -> bool:
         return exc.retriable and not exc.emitted_text
 
+    @staticmethod
+    def _can_fallback(exc: ProviderError, budget: RunnerBudget) -> bool:
+        """Whether another profile can safely handle this failed request.
+
+        Non-retriable HTTP responses (for example, HTTP 400) still qualify for
+        failover. Provider-local incomplete errors do not carry a status code,
+        and partial output or executed local tools make replay unsafe.
+        """
+
+        return (
+            (exc.retriable or exc.status_code is not None)
+            and not exc.emitted_text
+            and budget.local_tool_calls == 0
+        )
+
     async def _run_profile_with_retry(
         self,
         loaded: LoadedProfile,
@@ -733,8 +748,15 @@ class AgentChatService:
             limit=MAX_FALLBACK_PROFILES,
         )
 
-        for candidate in candidates:
-            if not is_compatible(root, candidate, has_images=has_images):
+        for index, candidate in enumerate(candidates):
+            reason = incompatibility_reason(root, candidate, has_images=has_images)
+            if reason is not None:
+                logger.warning(
+                    "Skipping incompatible fallback profile %s for %s: %s",
+                    candidate.name,
+                    root.name,
+                    reason,
+                )
                 continue
             try:
                 self.profile_manager.validate_root_profile(candidate)
@@ -746,8 +768,14 @@ class AgentChatService:
                     last_error = exc
                 continue
 
+            if candidate.name != root.name:
+                logger.info(
+                    "Trying fallback profile %s in chain rooted at %s",
+                    candidate.name,
+                    root.name,
+                )
             try:
-                return await self._run_profile_with_retry(
+                result = await self._run_profile_with_retry(
                     candidate,
                     messages,
                     subject_key=subject_key,
@@ -756,13 +784,33 @@ class AgentChatService:
                 )
             except ProviderError as exc:
                 last_error = exc
-                if not self._can_retry(exc):
+                if not self._can_fallback(exc, budget):
+                    logger.warning(
+                        "Profile %s failed; stopping fallback "
+                        "(retriable=%s, emitted_text=%s, local_tool_calls=%s)",
+                        candidate.name,
+                        exc.retriable,
+                        exc.emitted_text,
+                        budget.local_tool_calls,
+                    )
                     raise
+                fallback_names = [item.name for item in candidates[index + 1 :]]
                 logger.warning(
-                    "Profile %s exhausted retries: %s",
+                    "Profile %s failed (%s, status=%s); trying fallback "
+                    "candidates: %s",
                     candidate.name,
-                    exc,
+                    exc.error_type,
+                    exc.status_code,
+                    ", ".join(fallback_names) or "(none)",
                 )
+                continue
+            if candidate.name != root.name:
+                logger.info(
+                    "Fallback profile %s succeeded for %s",
+                    candidate.name,
+                    root.name,
+                )
+            return result
 
         if last_error is not None:
             raise last_error
@@ -1144,19 +1192,24 @@ class AgentChatService:
             )
             compaction_usage: Usage | None = None
             try:
-                result = await self._run_profile_with_retry(
+                result = await self._run_with_fallback(
                     loaded,
                     [*history, user_message],
                     subject_key=subject_key,
                     context_key=context_key,
-                    budget=RunnerBudget(),
                 )
             except ProviderError as exc:
                 if not exc.context_overflow or exc.emitted_text:
                     raise
+                compaction_profile = loaded
+                if exc.profile_name is not None:
+                    try:
+                        compaction_profile = self.profiles.get(exc.profile_name)
+                    except ProfileNotFoundError:
+                        pass
                 compacted = await self._compact_room_locked(
                     room,
-                    loaded,
+                    compaction_profile,
                     mode="overflow",
                 )
                 if compacted is None:
@@ -1164,12 +1217,11 @@ class AgentChatService:
                 compaction_usage = compacted.usage
                 room = await self.rooms.require(context_key)
                 history = await self._load_room_history(room, collected.images)
-                result = await self._run_profile_with_retry(
+                result = await self._run_with_fallback(
                     loaded,
                     [*history, user_message],
                     subject_key=subject_key,
                     context_key=context_key,
-                    budget=RunnerBudget(),
                 )
 
             reported_tokens = (

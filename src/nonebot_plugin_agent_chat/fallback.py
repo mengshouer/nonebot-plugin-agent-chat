@@ -19,6 +19,28 @@ def _requests_reasoning(loaded: LoadedProfile) -> bool:
     return loaded.config.reasoning_effort not in _REGISTERED_EFFORTS
 
 
+def incompatibility_reason(
+    root: LoadedProfile,
+    candidate: LoadedProfile,
+    *,
+    has_images: bool,
+) -> str | None:
+    """Explain why a fallback cannot preserve the root request's capabilities."""
+
+    if has_images and not candidate.config.capabilities.vision:
+        return "request contains images but profile has no vision capability"
+    if _requests_search(root) != _requests_search(candidate):
+        return "search requirement differs"
+    if _requests_reasoning(root) and not (
+        candidate.config.capabilities.reasoning and _requests_reasoning(candidate)
+    ):
+        return "reasoning requirement is not supported"
+    missing_tools = set(root.config.enabled_tools) - set(candidate.config.enabled_tools)
+    if missing_tools:
+        return f"enabled tools are missing: {', '.join(sorted(missing_tools))}"
+    return None
+
+
 def is_compatible(
     root: LoadedProfile,
     candidate: LoadedProfile,
@@ -32,12 +54,4 @@ def is_compatible(
     reasoning, and no losing an explicitly enabled tool.
     """
 
-    if has_images and not candidate.config.capabilities.vision:
-        return False
-    if _requests_search(root) != _requests_search(candidate):
-        return False
-    if _requests_reasoning(root) and not (
-        candidate.config.capabilities.reasoning and _requests_reasoning(candidate)
-    ):
-        return False
-    return set(root.config.enabled_tools).issubset(candidate.config.enabled_tools)
+    return incompatibility_reason(root, candidate, has_images=has_images) is None

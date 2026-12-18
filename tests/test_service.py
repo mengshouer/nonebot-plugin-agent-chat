@@ -781,6 +781,56 @@ class ServiceGuardTests(unittest.IsolatedAsyncioTestCase):
         cleanup_rooms.assert_awaited()
         cleanup_images.assert_awaited()
 
+    async def test_room_falls_back_from_bound_profile_on_http_400(self) -> None:
+        self.service.config.agent_chat_room_enabled = True
+        self.profile_path.write_text(
+            json.dumps(
+                {
+                    "protocol": "openai-responses",
+                    "model": "test",
+                    "fallback_profiles": ["backup"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.profiles / "backup.json").write_text(
+            json.dumps({"protocol": "anthropic-messages", "model": "backup"}),
+            encoding="utf-8",
+        )
+        await self.service.reload_profiles()
+        room = await self.service.create_room("room-fallback", "room")
+        attempts: list[str] = []
+
+        async def fake_run(service, loaded, messages, **kwargs):
+            del service, messages, kwargs
+            attempts.append(loaded.name)
+            if loaded.name == "primary":
+                raise ProviderError(
+                    "BadRequestError",
+                    status_code=400,
+                    error_type="BadRequestError",
+                )
+            return RunResult("answer", [], Usage(), 1, 0, 0, loaded.name)
+
+        with patch.object(
+            self.service,
+            "_run_profile",
+            new=types.MethodType(fake_run, self.service),
+        ):
+            result = await self.service.ask_room(
+                CollectedInput("question"),
+                subject_key="room-user",
+                context_key="room-fallback",
+            )
+
+        self.assertEqual(result.actual_profile, "backup")
+        self.assertEqual(attempts, ["primary", "backup"])
+        persisted_room = await self.service.room_status("room-fallback")
+        assert persisted_room is not None
+        self.assertEqual(persisted_room.profile, "primary")
+        history = await self.service.store.room_history(room.id)
+        self.assertEqual([item.text for item in history], ["question", "answer"])
+
     async def test_room_retries_bound_profile_without_fallback(self) -> None:
         self.service.config.agent_chat_room_enabled = True
         room = await self.service.create_room("room-retry", "room")

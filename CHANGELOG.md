@@ -9,6 +9,9 @@
 
 ### 变更
 
+- Agent Room 提问会从 Room 当前绑定的 profile 开始，按该 profile 的 `fallback_profiles` 尝试备用 profile；切换仅对当前请求生效，不修改 Room 绑定。所有请求在未生成可见正文且未执行本地工具时，HTTP 错误（包括不可重试的 4xx）也会进入 fallback；是否重试原 profile 仍由错误的 `retriable` 属性决定。
+- nb2 的 OpenAI Responses 适配器新增 `responses_compatibility_mode`：为适配只支持核心 Responses 字段的网关，省略 `reasoning.summary`、`tool_choice`、`parallel_tool_calls`、`max_tool_calls` 和来源 `include`。
+- OpenAI 兼容适配器按 pi 的方式归一化思考：依次识别 `reasoning_content`、`reasoning`、`reasoning_text`（同一 delta 多个字段只取第一个非空），合并并回传 `reasoning_details`；思考只用于工具续轮，不进入正文。只有思考、没有正文和 tool_calls 的 assistant 消息不再写回历史；流式遇到未知 delta 字段时记一条 debug 字段名日志，便于定位网关把思考塞进了哪里。
 - Agent Room 权限拆分：`ask` 与只读 `status` 对已放行会话开放（私聊匹配 `AGENT_CHAT_ALLOWED_USERS`、群聊匹配 `AGENT_CHAT_ALLOWED_GROUPS`，与 `/llm` 一致），`new`/`use`/`compact`/`clear`/`close`/`list`/`delete` 仍仅 superuser；此前 `/agent_room` 全部子命令仅 superuser。未放行用户发裸命令或纯文本会被静默忽略，只有显式子命令才提示无权限。
 - Room 的会话键在群聊/频道/话题中不再包含提问者：同一群或 topic 共用一个 Room（行为与文档一致），私聊仍为每人独立一份；同一 Room 忙时其他成员会被拒绝。
 - 整次运行的安全超时 `AGENT_CHAT_RUN_TIMEOUT_SECONDS` 默认改为 `0`（关闭，可显式开启）；排队等待并发槽和 Room 管理锁不再挤占执行预算，排队超时单独记为 `run_queue_timeout`。

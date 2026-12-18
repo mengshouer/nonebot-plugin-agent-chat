@@ -4,6 +4,7 @@ import json
 from typing import Any
 
 from anthropic import AsyncAnthropic
+from nonebot import logger
 
 from ..errors import ProviderError
 from ..models import (
@@ -26,6 +27,26 @@ from .base import (
     read_value,
     unique_sources,
     walk_mappings,
+)
+
+_KNOWN_BLOCK_TYPES = frozenset(
+    {
+        "text",
+        "thinking",
+        "redacted_thinking",
+        "tool_use",
+        "server_tool_use",
+        "web_search_tool_result",
+    }
+)
+_KNOWN_DELTA_TYPES = frozenset(
+    {
+        "text_delta",
+        "thinking_delta",
+        "signature_delta",
+        "input_json_delta",
+        "citations_delta",
+    }
 )
 
 
@@ -232,6 +253,7 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
         result_search_blocks = 0
         usage = Usage()
         finish_reason: str | None = None
+        seen_unknown: set[str] = set()
         stream: Any = None
 
         try:
@@ -254,6 +276,16 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                     if block:
                         blocks[index] = block
                         block_type = block.get("type")
+                        if (
+                            block_type is not None
+                            and str(block_type) not in _KNOWN_BLOCK_TYPES
+                        ):
+                            name = str(block_type)
+                            if name not in seen_unknown:
+                                # Field names only: locates gateways that wrap
+                                # thinking in a block type we do not understand.
+                                logger.debug("Unknown Anthropic block type: {}", name)
+                                seen_unknown.add(name)
                         if block_type == "text" and block.get("text"):
                             self.progress.advance()
                             text_parts.append(str(block["text"]))
@@ -285,6 +317,13 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                     index = int(read_value(event, "index", 0) or 0)
                     delta = read_value(event, "delta")
                     delta_type = str(read_value(delta, "type", ""))
+                    if (
+                        delta_type
+                        and delta_type not in _KNOWN_DELTA_TYPES
+                        and delta_type not in seen_unknown
+                    ):
+                        logger.debug("Unknown Anthropic delta type: {}", delta_type)
+                        seen_unknown.add(delta_type)
                     block = blocks.setdefault(index, {})
                     if delta_type == "text_delta":
                         text = str(read_value(delta, "text", "") or "")

@@ -87,6 +87,11 @@ class ProviderProfile(BaseModel):
     show_sources_text: bool | None = None
     show_sources_image: bool | None = None
     responses_store: bool = False
+    # Some OpenAI-compatible Responses gateways accept only the core request
+    # fields. When enabled, omit optional controls that compatible clients
+    # may not send (tool_choice, parallel_tool_calls, max_tool_calls, include,
+    # and reasoning.summary).
+    responses_compatibility_mode: bool = False
     fallback_profiles: list[str] = Field(default_factory=list, max_length=2)
     enabled_tools: list[str] = Field(default_factory=list)
     context_window: int = Field(default=200_000, ge=4096)

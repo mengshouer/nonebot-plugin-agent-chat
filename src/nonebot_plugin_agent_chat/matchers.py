@@ -390,8 +390,10 @@ async def _report_failure(bot: Bot, event: Event, exc: BaseException) -> None:
             await _send_plain_text(bot, event, "LLM 服务暂不可用，请联系管理员")
     elif isinstance(exc, ProviderError):
         logger.warning(
-            "Agent chat provider error [{}]: {}",
+            "Agent chat provider error [{}] from profile {} (HTTP {}): {}",
             exc.error_type,
+            exc.profile_name or "unknown",
+            exc.status_code if exc.status_code is not None else "unknown",
             exc,
         )
         if await SUPERUSER(bot, event):

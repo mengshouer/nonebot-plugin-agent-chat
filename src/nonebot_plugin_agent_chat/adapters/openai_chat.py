@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from nonebot import logger
 from openai import AsyncOpenAI
 
 from ..errors import ProviderError
@@ -15,6 +16,149 @@ from ..models import (
 )
 from ..tools import ToolSpec
 from .base import ProtocolAdapter, classify_provider_exception, model_stream, read_value
+
+# Reasoning travels in one of these delta fields depending on the provider:
+# DashScope/DeepSeek use reasoning_content, OpenRouter uses reasoning, and a few
+# servers use reasoning_text. The first non-empty field wins for each delta
+# because some gateways repeat the same text in more than one field.
+REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")
+_KNOWN_DELTA_FIELDS = frozenset(
+    {
+        "role",
+        "content",
+        "tool_calls",
+        "function_call",
+        "refusal",
+        "audio",
+        "annotations",
+        "reasoning_details",
+        *REASONING_FIELDS,
+    }
+)
+_DETAIL_TYPES = frozenset(
+    {"reasoning.summary", "reasoning.encrypted", "reasoning.text"}
+)
+
+
+def _delta_field_names(delta: Any) -> set[str]:
+    if isinstance(delta, dict):
+        return {str(key) for key in delta}
+    fields = getattr(delta, "model_fields_set", None)
+    return {str(name) for name in fields} if fields is not None else set()
+
+
+def _reasoning_detail(raw: Any) -> dict[str, Any] | None:
+    """Validate one OpenRouter-style reasoning detail, mirroring pi's rules."""
+
+    if not isinstance(raw, dict):
+        return None
+    kind = raw.get("type")
+    # A JSON detail may carry a list/dict here; membership would raise TypeError
+    # and abort the whole turn instead of ignoring one malformed entry.
+    if not isinstance(kind, str) or kind not in _DETAIL_TYPES:
+        return None
+    for key in ("id", "format"):
+        if raw.get(key) is not None and not isinstance(raw[key], str):
+            return None
+    index = raw.get("index")
+    if index is not None and (isinstance(index, bool) or not isinstance(index, int)):
+        return None
+    if kind == "reasoning.summary" and not isinstance(raw.get("summary"), str):
+        return None
+    if kind == "reasoning.encrypted" and not isinstance(raw.get("data"), str):
+        return None
+    if kind == "reasoning.text":
+        if not isinstance(raw.get("text"), str):
+            return None
+        if raw.get("signature") is not None and not isinstance(raw["signature"], str):
+            return None
+    return dict(raw)
+
+
+def _fill_missing_detail_fields(target: dict[str, Any], source: dict[str, Any]) -> None:
+    for key in ("id", "format", "index"):
+        if target.get(key) is None and source.get(key) is not None:
+            target[key] = source[key]
+
+
+def append_reasoning_detail(details: list[dict[str, Any]], raw: Any) -> bool:
+    """Merge chunks only when their detail identity remains compatible."""
+
+    detail = _reasoning_detail(raw)
+    if detail is None:
+        return False
+    last = details[-1] if details else None
+    kind = str(detail["type"])
+    same_detail = last is not None and all(
+        last.get(field) is None
+        or detail.get(field) is None
+        or last[field] == detail[field]
+        for field in ("id", "format", "index")
+    )
+    if (
+        same_detail
+        and last is not None
+        and last.get("type") == kind == "reasoning.text"
+    ):
+        last["text"] = str(last.get("text") or "") + str(detail["text"])
+        if not last.get("signature") and detail.get("signature"):
+            last["signature"] = detail["signature"]
+        _fill_missing_detail_fields(last, detail)
+        return True
+    if (
+        same_detail
+        and last is not None
+        and last.get("type") == kind == "reasoning.summary"
+    ):
+        last["summary"] = str(last.get("summary") or "") + str(detail["summary"])
+        _fill_missing_detail_fields(last, detail)
+        return True
+    details.append(detail)
+    return True
+
+
+class ReasoningStream:
+    """Collect hidden reasoning so it can be replayed, never displayed.
+
+    Uses pi's strategy: the first non-empty field of each delta is the one that
+    counts, and the field name becomes the replay signature; structured
+    ``reasoning_details`` take precedence over a plain reasoning field.
+    """
+
+    def __init__(self) -> None:
+        self.field: str | None = None
+        self.parts: list[str] = []
+        self.details: list[dict[str, Any]] = []
+
+    def feed(self, delta: Any) -> bool:
+        """Return True when this delta carried real reasoning."""
+
+        produced = False
+        for field in REASONING_FIELDS:
+            value = read_value(delta, field)
+            if isinstance(value, str) and value:
+                if self.field is None:
+                    self.field = field
+                self.parts.append(value)
+                produced = True
+                break
+        details = read_value(delta, "reasoning_details")
+        if isinstance(details, list):
+            for raw in details:
+                if append_reasoning_detail(self.details, raw):
+                    produced = True
+        if self.details:
+            # Structured details win on replay, so drop the plain copy instead
+            # of buffering reasoning twice.
+            self.parts.clear()
+        return produced
+
+    def native_items(self) -> list[dict[str, Any]]:
+        if self.details:
+            return [{"reasoning_details": self.details}]
+        if self.field is not None and self.parts:
+            return [{self.field: "".join(self.parts)}]
+        return []
 
 
 class ThinkTagFilter:
@@ -89,16 +233,30 @@ class OpenAIChatAdapter(ProtocolAdapter):
                 else:
                     output.append({"role": "user", "content": message.text})
             elif message.role is MessageRole.ASSISTANT:
+                if not message.text and not message.tool_calls:
+                    # Reasoning-only turns have no replayable content and some
+                    # providers reject an assistant message without content or
+                    # tool calls, so drop them (pi does the same).
+                    continue
                 item: dict[str, Any] = {
                     "role": "assistant",
                     "content": message.text or None,
                 }
                 for native in message.native_items:
-                    reasoning_content = native.get("reasoning_content")
-                    if reasoning_content:
-                        # Compatible reasoning models require this opaque block
-                        # for tool continuation. It is never surfaced to users.
-                        item["reasoning_content"] = reasoning_content
+                    details = native.get("reasoning_details")
+                    if isinstance(details, list) and details:
+                        item["reasoning_details"] = details
+                        break
+                    replay_field = next(
+                        (
+                            field
+                            for field in REASONING_FIELDS
+                            if isinstance(native.get(field), str) and native[field]
+                        ),
+                        None,
+                    )
+                    if replay_field is not None:
+                        item[replay_field] = native[replay_field]
                         break
                 if message.tool_calls:
                     item["tool_calls"] = [
@@ -179,7 +337,8 @@ class OpenAIChatAdapter(ProtocolAdapter):
             request["parallel_tool_calls"] = False
 
         text_parts: list[str] = []
-        reasoning_parts: list[str] = []
+        reasoning = ReasoningStream()
+        seen_delta_fields: set[str] = set()
         calls: dict[int, dict[str, str]] = {}
         finish_reason: str | None = None
         usage = Usage()
@@ -215,10 +374,17 @@ class OpenAIChatAdapter(ProtocolAdapter):
                 choice = choices[0]
                 finish_reason = read_value(choice, "finish_reason") or finish_reason
                 delta = read_value(choice, "delta")
-                reasoning_content = read_value(delta, "reasoning_content")
-                if isinstance(reasoning_content, str) and reasoning_content:
+                unknown = _delta_field_names(delta) - _KNOWN_DELTA_FIELDS
+                fresh = unknown - seen_delta_fields
+                if fresh:
+                    # Field names only: if a gateway leaks thinking into an
+                    # unexpected place, this is how the operator finds it.
+                    logger.debug(
+                        "Unknown chat delta fields: {}", ", ".join(sorted(fresh))
+                    )
+                    seen_delta_fields |= fresh
+                if reasoning.feed(delta):
                     self.progress.advance()
-                    reasoning_parts.append(reasoning_content)
                 content = read_value(delta, "content")
                 if isinstance(content, str) and content:
                     self.progress.advance()
@@ -270,9 +436,7 @@ class OpenAIChatAdapter(ProtocolAdapter):
             if value["name"]
         ]
 
-        native_items = []
-        if reasoning_parts:
-            native_items.append({"reasoning_content": "".join(reasoning_parts)})
+        native_items = reasoning.native_items()
         return ModelTurn(
             text="".join(text_parts),
             tool_calls=tool_calls,
